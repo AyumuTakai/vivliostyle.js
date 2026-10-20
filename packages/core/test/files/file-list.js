@@ -496,6 +496,14 @@ module.exports = [
       },
       { file: "all-shorthand.html", title: "all shorthand property" },
       { file: "env-doc-title.html", title: "env(doc-title) function" },
+      {
+        file: "first-line-line-height.html",
+        title: "::first-line line-height on the first line box",
+      },
+      {
+        file: "first-line-next-block-pushed.html",
+        title: "Block after ::first-line is not pushed to the next page",
+      },
     ],
   },
   {
@@ -952,7 +960,8 @@ module.exports = [
       },
       {
         file: "text-spacing/first-line-break-duplication.html",
-        title: "Forced break after ::first-line (Issue #2196)",
+        title:
+          "Forced break and text-autospace after ::first-line (Issue #2196)",
       },
     ],
   },
@@ -970,6 +979,15 @@ module.exports = [
       {
         file: "text-spacing/hanging-punctuation-first-indent-ja.html",
         title: "hanging-punctuation:first with text-indent (Japanese)",
+      },
+      {
+        file: "text-spacing/hanging-punctuation-rtl.html",
+        title: "hanging-punctuation:last in right-to-left text",
+      },
+      {
+        file: "text-spacing/hanging-punctuation-inline-border.html",
+        title:
+          "hanging-punctuation first/last with inline border/padding (Issue #2194)",
       },
     ],
   },

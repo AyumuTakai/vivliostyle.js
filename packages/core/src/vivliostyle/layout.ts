@@ -2405,6 +2405,12 @@ export class Column extends VtreeImpl.Container implements Layout.Column {
         nodeContext,
         lastCheckPoints,
       );
+      // The rest of the block has been rebuilt with new view
+      // nodes, so text-spacing etc. must be applied again.
+      // (Issue #2196)
+      if (lastCheckPoints.length > 0) {
+        this.postLayoutBlock(resNodeContext, lastCheckPoints);
+      }
     }
     checkPoints.push(...lastCheckPoints);
     if (VIVLIOSTYLE_DEBUG) {
@@ -2512,41 +2518,6 @@ export class Column extends VtreeImpl.Container implements Layout.Column {
     // Text-spacing etc. must be done before calculating edge. (Issue #898)
     this.postLayoutBlock(resNodeContext, checkPoints);
 
-    // Record the height
-    // TODO: should this be done after first-line calculation?
-    // Suppress ancestor block-end padding/border during edge
-    // calculation to prevent false overflow from browser column
-    // breaking. (Issue #1846)
-    const restoreInset = this.suppressOpenAncestorBlockEndInset(
-      resNodeContext ?? nodeContext,
-    );
-    let edge = this.calculateEdge(
-      resNodeContext,
-      checkPoints,
-      checkPointIndex,
-      checkPoints[checkPointIndex].boxOffset,
-    );
-    restoreInset();
-    let overflown = false;
-    if (!resNodeContext || !LayoutHelper.isOrphan(resNodeContext.viewNode)) {
-      const offsets = BreakPosition.calculateOffset(
-        resNodeContext,
-        this.collectElementsOffset(),
-      );
-      overflown = this.isOverflown(
-        edge + (this.vertical ? -1 : 1) * offsets.minimum,
-      );
-      if (
-        this.isOverflown(edge + (this.vertical ? -1 : 1) * offsets.current) &&
-        !this.nodeContextOverflowingDueToRepetitiveElements
-      ) {
-        this.nodeContextOverflowingDueToRepetitiveElements = resNodeContext;
-      }
-    }
-    if (resNodeContext == null) {
-      edge += this.getTrailingMarginEdgeAdjustment(checkPoints);
-    }
-    this.updateMaxReachedAfterEdge(edge);
     // possibly need to deal with :first-line and friends
     let nodeContextAfterLines: Vtree.NodeContext | null =
       nodeContext.firstPseudo
@@ -2556,6 +2527,53 @@ export class Column extends VtreeImpl.Container implements Layout.Column {
             checkPoints,
           )
         : resNodeContext;
+
+    // Record the height. This must be done after the ::first-line
+    // calculation: until then the whole block is laid out with the
+    // ::first-line style, which can make it look taller than it is
+    // and cause a false overflow.
+    let overflown = false;
+    const lastCheckPointIndex = checkPoints.length - 1;
+    if (lastCheckPointIndex >= 0) {
+      // Suppress ancestor block-end padding/border during edge
+      // calculation to prevent false overflow from browser column
+      // breaking. (Issue #1846)
+      const restoreInset = this.suppressOpenAncestorBlockEndInset(
+        nodeContextAfterLines ?? nodeContext,
+      );
+      let edge = this.calculateEdge(
+        nodeContextAfterLines,
+        checkPoints,
+        lastCheckPointIndex,
+        checkPoints[lastCheckPointIndex].boxOffset,
+      );
+      restoreInset();
+      if (
+        !nodeContextAfterLines ||
+        !LayoutHelper.isOrphan(nodeContextAfterLines.viewNode)
+      ) {
+        const offsets = BreakPosition.calculateOffset(
+          nodeContextAfterLines,
+          this.collectElementsOffset(),
+        );
+        overflown = this.isOverflown(
+          edge + (this.vertical ? -1 : 1) * offsets.minimum,
+        );
+        if (
+          this.isOverflown(
+            edge + (this.vertical ? -1 : 1) * offsets.current,
+          ) &&
+          !this.nodeContextOverflowingDueToRepetitiveElements
+        ) {
+          this.nodeContextOverflowingDueToRepetitiveElements =
+            nodeContextAfterLines;
+        }
+      }
+      if (nodeContextAfterLines == null) {
+        edge += this.getTrailingMarginEdgeAdjustment(checkPoints);
+      }
+      this.updateMaxReachedAfterEdge(edge);
+    }
 
     // Text-spacing etc. must be done before calculating edge. (Issue #898)
     // this.postLayoutBlock(nodeContext, checkPoints);
