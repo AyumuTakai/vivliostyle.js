@@ -78,6 +78,7 @@ export class EdgeBreakPosition
   overflowIfRepetitiveElementsDropped: boolean;
   protected isEdgeUpdated: boolean = false;
   private edge: number = 0;
+  edgeWhenSaved: number = NaN;
 
   constructor(
     public readonly position: Vtree.NodeContext,
@@ -123,17 +124,48 @@ export class EdgeBreakPosition
         this.position,
         column.clientLayout,
         0,
-        column.vertical,
+        column.writingMode,
       ) + clonedPaddingBorder;
+    if (
+      this.position.after &&
+      !isNaN(this.edgeWhenSaved) &&
+      column.isOverflown(this.edge) &&
+      !column.isOverflown(this.edgeWhenSaved) &&
+      LayoutHelper.isInTableMovedToLaterColumn(
+        this.position.viewNode,
+        column.clientLayout,
+        column.writingMode,
+      )
+    ) {
+      // The browser moved the whole table to a later column because content
+      // after this position overflows (Firefox does so in a non-root
+      // multi-column element), so the edge measured now is not where the
+      // break would be: take the edge measured when the position was saved.
+      this.edge = this.edgeWhenSaved;
+    }
 
-    if (!this.position.after && !this.position.inline) {
+    const edgeBeforeBoxInLaterColumn =
+      !this.position.after && !this.position.inline
+        ? LayoutHelper.calculateEdgeBeforeBoxInLaterColumn(
+            this.position.viewNode as Element,
+            column.clientLayout,
+            column.writingMode,
+          )
+        : NaN;
+    if (!isNaN(edgeBeforeBoxInLaterColumn)) {
+      // The box was moved to a later column as a whole by the browser's
+      // column breaking (e.g., it starts exactly at the end of the column):
+      // measure the break before it at the end of the preceding box.
+      // (Issue #2298)
+      this.edge = edgeBeforeBoxInLaterColumn + clonedPaddingBorder;
+    } else if (!this.position.after && !this.position.inline) {
       // Subtract marginBlockStart from the edge (Issue #611)
       const marginBlockStart = column.parseComputedLength(
         column.clientLayout.getElementComputedStyle(
           this.position.viewNode as Element,
         ).marginBlockStart,
       );
-      this.edge -= (column.vertical ? -1 : 1) * marginBlockStart;
+      this.edge -= column.getBoxDir() * marginBlockStart;
     } else if (
       this.position.after &&
       this.position.shadowContext?.root.id === "table-cell"
@@ -167,7 +199,7 @@ export class EdgeBreakPosition
           }
           if (elem === table) break;
         }
-        this.edge += (column.vertical ? -1 : 1) * (padding + border);
+        this.edge += column.getBoxDir() * (padding + border);
       }
     }
 
@@ -181,10 +213,10 @@ export class EdgeBreakPosition
     const edge = this.edge;
     const offsets = this.calculateOffset(column);
     this.overflowIfRepetitiveElementsDropped = column.isOverflown(
-      edge + (column.vertical ? -1 : 1) * offsets.minimum,
+      edge + column.getBoxDir() * offsets.minimum,
     );
     this.overflows = this.position.overflow = column.isOverflown(
-      edge + (column.vertical ? -1 : 1) * offsets.current,
+      edge + column.getBoxDir() * offsets.current,
     );
   }
 

@@ -24,6 +24,7 @@ import * as Base from "./base";
 import * as CmykStore from "./cmyk-store";
 import * as CounterStyle from "./counter-style";
 import * as Css from "./css";
+import * as CssLogicalUtil from "./css-logical-util";
 import * as CssParser from "./css-parser";
 import * as CssProp from "./css-prop";
 import * as CssTokenizer from "./css-tokenizer";
@@ -138,7 +139,7 @@ export const inheritedProps = {
   "text-wrap-mode": true,
   "text-wrap-style": true,
   visibility: true,
-  "white-space": true,
+  "white-space-collapse": true,
   widows: true,
   "word-break": true,
   "word-spacing": true,
@@ -1115,6 +1116,21 @@ export function hasKeywordName(value: Css.Val, name: string): boolean {
 }
 
 /**
+ * Whether the value of an inherited property makes the element take the value
+ * of its parent: `inherit`, `unset` (the same as `inherit` for an inherited
+ * property), and `currentcolor` in `color`. The keywords are compared by name,
+ * because a keyword that comes from a custom property is not canonicalized,
+ * e.g. `--x: INHERIT; color: var(--x)`.
+ */
+export function isInheritingValue(propName: string, value: Css.Val): boolean {
+  return (
+    hasKeywordName(value, "inherit") ||
+    hasKeywordName(value, "unset") ||
+    (propName === "color" && hasKeywordName(value, "currentcolor"))
+  );
+}
+
+/**
  * Resolve the relative font-size keywords `larger`/`smaller` against the
  * parent font-size, using the same factor (1.2) as browsers. (Issue #2174)
  */
@@ -1333,7 +1349,9 @@ export function isInvalidLineHeight(
   if (value instanceof Css.Numeric) {
     return value.num < 0 || !CSS.supports("line-height", checkableText(value));
   }
-  return value instanceof Css.Ident;
+  // Any other form, i.e. an identifier other than `normal`, a string or a
+  // list that a var() substitution put into the declaration, is rejected.
+  return true;
 }
 
 /**
@@ -2357,7 +2375,7 @@ export class InheritanceVisitor extends Css.FilterVisitor {
             parentFontSize,
             this.metricProperties(),
           )
-        : null) ?? this.context.pref.lineHeight * parentFontSize
+        : null) ?? Exprs.fallbackLineHeightRatio * parentFontSize
     );
   }
 
@@ -2669,6 +2687,7 @@ export class ApplyRuleAction extends CascadeAction {
 export type PrimarySlot = {
   table: ActionTable;
   key: string;
+  htmlKey?: string;
 };
 
 export abstract class ChainedAction {
@@ -2703,7 +2722,14 @@ export abstract class WiredAction<
   makePrimary(cascade: Cascade): boolean {
     const slot = this.condition.primarySlot(cascade);
     if (slot) {
-      cascade.insertInTable(slot.table, slot.key, this.chained);
+      if (slot.htmlKey !== undefined) {
+        // The lookup finds candidates under either spelling. The guard
+        // selects the spelling that applies to the current element.
+        cascade.insertInTable(slot.table, slot.key, this);
+        cascade.insertInTable(slot.table, slot.htmlKey, this);
+      } else {
+        cascade.insertInTable(slot.table, slot.key, this.chained);
+      }
       return true;
     }
     return false;
@@ -2775,12 +2801,22 @@ export class CheckIdAction extends ChainedAction {
 }
 
 export class CheckLocalNameAction extends ChainedAction {
+  protected readonly htmlLocalName: string;
+
   constructor(public readonly localName: string) {
     super();
+    this.htmlLocalName = asciiLowerCase(localName);
   }
 
-  override matches(cascadeInstance: StyledCascadeInstance): boolean {
-    return cascadeInstance.instance.currentLocalName == this.localName;
+  override matches(cascadeInstance: ElementCascadeInstance): boolean {
+    const { currentLocalName, currentNamespace } = cascadeInstance.instance;
+    const name =
+      this.localName !== this.htmlLocalName &&
+      currentNamespace === Base.NS.XHTML &&
+      cascadeInstance.currentElement?.ownerDocument.contentType === "text/html"
+        ? this.htmlLocalName
+        : this.localName;
+    return currentLocalName === name;
   }
 
   override getPriority(): number {
@@ -2789,29 +2825,29 @@ export class CheckLocalNameAction extends ChainedAction {
   // tag is a pretty good thing to check, after epub:type
 
   override primarySlot(cascade: Cascade): PrimarySlot | null {
-    return { table: cascade.tags, key: this.localName };
+    return {
+      table: cascade.tags,
+      key: this.localName,
+      htmlKey:
+        this.localName !== this.htmlLocalName ? this.htmlLocalName : undefined,
+    };
   }
 }
 
-export class CheckNSTagAction extends ChainedAction {
+export class CheckNSTagAction extends CheckLocalNameAction {
   constructor(
     public readonly ns: string,
-    public readonly localName: string,
+    localName: string,
   ) {
-    super();
+    super(localName);
   }
 
-  override matches(cascadeInstance: StyledCascadeInstance): boolean {
+  override matches(cascadeInstance: ElementCascadeInstance): boolean {
     return (
-      cascadeInstance.instance.currentLocalName == this.localName &&
-      cascadeInstance.instance.currentNamespace == this.ns
+      cascadeInstance.instance.currentNamespace === this.ns &&
+      super.matches(cascadeInstance)
     );
   }
-
-  override getPriority(): number {
-    return 8;
-  }
-  // tag is a pretty good thing to check, after epub:type
 
   override primarySlot(cascade: Cascade): PrimarySlot | null {
     let prefix = cascade.nsPrefix.get(this.ns);
@@ -2819,7 +2855,14 @@ export class CheckNSTagAction extends ChainedAction {
       prefix = `ns${cascade.nsCount++}:`;
       cascade.nsPrefix.set(this.ns, prefix);
     }
-    return { table: cascade.nstags, key: prefix + this.localName };
+    return {
+      table: cascade.nstags,
+      key: prefix + this.localName,
+      htmlKey:
+        this.ns === Base.NS.XHTML && this.localName !== this.htmlLocalName
+          ? prefix + this.htmlLocalName
+          : undefined,
+    };
   }
 }
 
@@ -2878,20 +2921,24 @@ function checkAttribute(
   if (!element) {
     return false;
   }
-  const htmlAttributeNamesAreCaseInsensitive =
-    element.ownerDocument?.contentType === "text/html";
-  const selectorName = htmlAttributeNamesAreCaseInsensitive
-    ? asciiLowerCase(name)
-    : name;
+  // HTML folds the selector name. DOM APIs can preserve uppercase in the
+  // attribute's local name, which is compared as stored.
+  const unnamespacedSelectorName =
+    element.namespaceURI === Base.NS.XHTML &&
+    element.ownerDocument.contentType === "text/html"
+      ? asciiLowerCase(name)
+      : name;
   if (ns !== null) {
-    const attribute = element.getAttributeNodeNS(ns || null, selectorName);
+    const attribute = element.getAttributeNodeNS(
+      ns || null,
+      ns ? name : unnamespacedSelectorName,
+    );
     return !!attribute && pred(attribute);
   }
   for (const attribute of Array.from(element.attributes)) {
-    const attributeName = htmlAttributeNamesAreCaseInsensitive
-      ? asciiLowerCase(attribute.localName)
-      : attribute.localName;
-    if (attributeName === selectorName && pred(attribute)) {
+    const selectorName =
+      attribute.namespaceURI === null ? unnamespacedSelectorName : name;
+    if (attribute.localName === selectorName && pred(attribute)) {
       return true;
     }
   }
@@ -3838,6 +3885,41 @@ export class RestoreLangItem implements ConditionItem {
   }
 }
 
+const defaultQuotes = [
+  new Css.Str("\u201c"),
+  new Css.Str("\u201d"),
+  new Css.Str("\u2018"),
+  new Css.Str("\u2019"),
+];
+const emptyQuotes = [new Css.Str(""), new Css.Str("")];
+
+export function resolveQuotes(
+  value: Css.Val | undefined,
+  inherited = defaultQuotes,
+): Css.Str[] {
+  if (value && hasKeywordName(value, "none")) {
+    return emptyQuotes;
+  }
+  if (
+    value &&
+    (hasKeywordName(value, "auto") || hasKeywordName(value, "initial"))
+  ) {
+    // FIXME: quotes:auto should be based on the content language.
+    return defaultQuotes;
+  }
+  if (value instanceof Css.SpaceList) {
+    const pairs = value.values;
+    if (
+      pairs.length > 0 &&
+      pairs.length % 2 === 0 &&
+      pairs.every((mark) => mark instanceof Css.Str)
+    ) {
+      return pairs;
+    }
+  }
+  return inherited;
+}
+
 /**
  * Not a true condition item, this class manages inheritance of quotes property
  */
@@ -3949,6 +4031,19 @@ export interface CounterResolver {
    * https://drafts.csswg.org/css-gcpm-3/#running-elements
    */
   setRunningElement(name: string, elementOffset: number): void;
+
+  /**
+   * Set bookmark for the CSS bookmark-level, bookmark-label and
+   * bookmark-state properties
+   * https://drafts.csswg.org/css-content-3/#bookmark-generation
+   */
+  setBookmark(
+    element: Element,
+    elementOffset: number,
+    level: number,
+    label: string,
+    closed: boolean,
+  ): void;
 }
 
 export class AttrValueFilterVisitor extends Css.FilterVisitor {
@@ -4770,10 +4865,7 @@ function getContentWidth(
 
   const totalWidth = rects.reduce(
     (acc, rect) =>
-      acc +
-      (writingMode === "vertical-rl" || writingMode === "vertical-lr"
-        ? rect.height
-        : rect.width),
+      acc + (CssLogicalUtil.isVertical(writingMode) ? rect.height : rect.width),
     0,
   );
 
@@ -4882,24 +4974,31 @@ const postLayoutBlockLeader: Plugin.PostLayoutBlockHook = (
       previousLineBreak.remove();
     }
 
-    const vertical =
-      writingMode === "vertical-rl" || writingMode === "vertical-lr";
+    const vertical = CssLogicalUtil.isVertical(writingMode);
     const [inlineLowSide, inlineHighSide] = vertical
       ? (["top", "bottom"] as const)
       : (["left", "right"] as const);
     const [blockLowSide, blockHighSide] = vertical
       ? (["left", "right"] as const)
       : (["top", "bottom"] as const);
-    const [blockStartSide, blockEndSide] =
-      writingMode === "vertical-rl"
-        ? ([blockHighSide, blockLowSide] as const)
-        : ([blockLowSide, blockHighSide] as const);
-    const blockSign = writingMode === "vertical-rl" ? -1 : 1;
-    const [inlineStartSide, inlineEndSide] =
-      direction === "rtl"
-        ? ([inlineHighSide, inlineLowSide] as const)
-        : ([inlineLowSide, inlineHighSide] as const);
-    const inlineSign = direction === "rtl" ? -1 : 1;
+    const [blockStartSide, blockEndSide] = CssLogicalUtil.isBlockReversed(
+      writingMode,
+    )
+      ? ([blockHighSide, blockLowSide] as const)
+      : ([blockLowSide, blockHighSide] as const);
+    const blockSign = CssLogicalUtil.isBlockReversed(writingMode) ? -1 : 1;
+    const [inlineStartSide, inlineEndSide] = CssLogicalUtil.isInlineReversed(
+      writingMode,
+      direction === "rtl",
+    )
+      ? ([inlineHighSide, inlineLowSide] as const)
+      : ([inlineLowSide, inlineHighSide] as const);
+    const inlineSign = CssLogicalUtil.isInlineReversed(
+      writingMode,
+      direction === "rtl",
+    )
+      ? -1
+      : 1;
     const inlineSizeOf = (rect: Vtree.ClientRect) =>
       rect[inlineHighSide] - rect[inlineLowSide];
     // The comparisons below run between client rects that separate layout
@@ -4924,8 +5023,12 @@ const postLayoutBlockLeader: Plugin.PostLayoutBlockHook = (
       container.viewNode,
     );
     const lineIsRtl = containerStyle.direction === "rtl";
-    const lineStartSide = lineIsRtl ? inlineHighSide : inlineLowSide;
-    const lineSign = lineIsRtl ? -1 : 1;
+    const lineIsReversed = CssLogicalUtil.isInlineReversed(
+      writingMode,
+      lineIsRtl,
+    );
+    const lineStartSide = lineIsReversed ? inlineHighSide : inlineLowSide;
+    const lineSign = lineIsReversed ? -1 : 1;
     const leaderRunsWithTheLine = lineIsRtl === (direction === "rtl");
 
     // The client rect of the block container is its border box, while its
@@ -5460,7 +5563,7 @@ export class CascadeInstance {
     [key: string]: "reset" | "set" | "increment";
   } = Object.create(null);
   counterScoping: ({ [key: string]: boolean } | null)[] = [Object.create(null)];
-  quotes: Css.Str[];
+  quotes = defaultQuotes;
   quoteDepth: number = 0;
   lang: string = "";
   siblingOrderStack: number[] = [0];
@@ -5491,12 +5594,6 @@ export class CascadeInstance {
     public readonly mergeValidatorSet: CssValidator.ValidatorSet | null,
   ) {
     this.code = cascade;
-    this.quotes = [
-      new Css.Str("\u201c"),
-      new Css.Str("\u201d"),
-      new Css.Str("\u2018"),
-      new Css.Str("\u2019"),
-    ];
     this.currentSiblingTypeCounts = this.siblingTypeCountsStack[0];
     this.followingSiblingOrderStack = [this.currentFollowingSiblingOrder];
     this.currentFollowingSiblingTypeCounts = this.siblingTypeCountsStack[0];
@@ -5615,11 +5712,16 @@ export class CascadeInstance {
     scoping[counterName] = true;
   }
 
-  pushCounters(props: ElementStyle, elementStyle: ElementStyle): void {
-    const counterChanges = new Set<string>();
-    const counterChangeTypes: {
-      [key: string]: "reset" | "set" | "increment";
-    } = Object.create(null);
+  pushCounters(
+    props: ElementStyle,
+    elementStyle: ElementStyle,
+    accumulateChanges = false,
+  ): void {
+    if (!accumulateChanges) {
+      this.lastCounterChanges = [];
+      this.lastCounterChangeTypes = Object.create(null);
+    }
+    const counterChangeTypes = this.lastCounterChangeTypes;
     let displayVal: Css.Val = Css.ident.inline;
     const display = props["display"] as CascadeValue;
     if (display) {
@@ -5628,13 +5730,9 @@ export class CascadeInstance {
     // Ignore counter-* on 'display: none' elements and their descendants
     if (displayVal === Css.ident.none) {
       this.currentElement?.setAttribute("data-viv-display-none", "true");
-      this.lastCounterChanges = [];
-      this.lastCounterChangeTypes = Object.create(null);
       this.counterScoping.push(null);
       return;
     } else if (this.currentElement?.closest("[data-viv-display-none]")) {
-      this.lastCounterChanges = [];
-      this.lastCounterChangeTypes = Object.create(null);
       this.counterScoping.push(null);
       return;
     }
@@ -5728,13 +5826,11 @@ export class CascadeInstance {
     }
     if (resetMap) {
       for (const resetCounterName in resetMap) {
-        counterChanges.add(resetCounterName);
         counterChangeTypes[resetCounterName] = "reset";
       }
     }
     if (incrementMap) {
       for (const incrementCounterName in incrementMap) {
-        counterChanges.add(incrementCounterName);
         if (!counterChangeTypes[incrementCounterName]) {
           counterChangeTypes[incrementCounterName] = "increment";
         }
@@ -5742,12 +5838,12 @@ export class CascadeInstance {
     }
     if (setMap) {
       for (const setCounterName in setMap) {
-        counterChanges.add(setCounterName);
         counterChangeTypes[setCounterName] = "set";
       }
     }
-    this.lastCounterChanges = Array.from(counterChanges);
-    this.lastCounterChangeTypes = counterChangeTypes;
+    if (resetMap || incrementMap || setMap) {
+      this.lastCounterChanges = Object.keys(counterChangeTypes);
+    }
     if (resetMap) {
       for (const resetCounterName in resetMap) {
         this.defineCounter(resetCounterName, resetMap[resetCounterName]);
@@ -5857,6 +5953,77 @@ export class CascadeInstance {
   }
 
   /**
+   * Process CSS bookmark-level, bookmark-label and bookmark-state properties
+   * https://drafts.csswg.org/css-content-3/#bookmark-generation
+   */
+  setBookmark(
+    props: ElementStyle,
+    element: Element,
+    elementOffset: number,
+  ): void {
+    // These properties are not inherited by default, but they are kept in
+    // the element style (not passed to the DOM, see
+    // Vgen.propertiesNotPassedToDOM), so that a child with an explicit
+    // `inherit` value can get the value of its parent. Returns null for the
+    // initial value.
+    const getValue = (name: string): Css.Val | null => {
+      let style = props;
+      for (let e = element; ;) {
+        let value = (style[name] as CascadeValue)?.value ?? null;
+        if (value && !Css.isDefaultingValue(value)) {
+          // Revalidate, since a value substituted from var() is not
+          // validated (e.g., `--label: none; bookmark-label: var(--label)`)
+          // and the keyword case is kept.
+          value = value.visit(this.validatorSet.validators.get(name)) ?? null;
+          return value && !Css.isDefaultingValue(value) ? value : null;
+        }
+        if (value !== Css.ident.inherit) {
+          return null; // unspecified, initial, unset, etc.
+        }
+        e = e.parentElement;
+        if (!e) {
+          return null;
+        }
+        style = this.styles.styleOf(e);
+      }
+    };
+    const level = getValue("bookmark-level");
+    if (
+      !(level instanceof Css.Num) ||
+      !Number.isInteger(level.num) ||
+      level.num < 1
+    ) {
+      return; // bookmark-level: none (initial value)
+    }
+    const labelValue = getValue("bookmark-label");
+    let label: string;
+    if (labelValue) {
+      // Do not let open-quote/close-quote in the label change the quotes
+      // rendered in the document.
+      const originalQuoteDepth = this.quoteDepth;
+      const contentVal = labelValue.visit(
+        new ContentPropVisitor(this, element, this.counterResolver, props),
+      );
+      label = getStringValueFromCssContentVal(contentVal, this.context);
+      this.quoteDepth = originalQuoteDepth;
+    } else {
+      // bookmark-label initial value: content(text)
+      label = element.textContent;
+    }
+    label = label.replace(/\s+/g, " ").trim();
+    // The keyword may keep its case when given via var().
+    const closed =
+      getValue("bookmark-state")?.toString().toLowerCase() === "closed";
+    this.counterResolver.setBookmark(
+      element,
+      elementOffset,
+      level.num,
+      label,
+      closed,
+    );
+  }
+
+  /**
    * Process CSS running elements
    * https://drafts.csswg.org/css-gcpm-3/#running-elements
    */
@@ -5877,7 +6044,12 @@ export class CascadeInstance {
     elementStyle: ElementStyle,
     pseudoName?: string,
   ): void {
-    this.pushCounters(pseudoprops, elementStyle);
+    // The styler snapshots counters after the leading pseudos. Keep the
+    // footnote increment at the call's source offset even when a subsequent
+    // pseudo only reads it. Deferred ::after content has its own position.
+    const keepFootnoteChanges =
+      !!pseudoName && !!this.lastCounterChangeTypes["footnote"];
+    this.pushCounters(pseudoprops, elementStyle, keepFootnoteChanges);
     const content = pseudoprops["content"] as CascadeValue;
     if (content) {
       pseudoprops["content"] = content.filterValue(
@@ -6013,30 +6185,13 @@ export class CascadeInstance {
     this.applyCmykFilter(baseStyle, element);
 
     this.applyAttrFilter(element, baseStyle);
-    const quotesCasc = baseStyle["quotes"] as CascadeValue;
-    let itemToPushLast: QuotesScopeItem | null = null;
-    if (quotesCasc) {
-      const quotesVal = quotesCasc.evaluate(this.context);
-      if (quotesVal) {
-        itemToPushLast = new QuotesScopeItem(this.quotes);
-        if (quotesVal === Css.ident.none) {
-          this.quotes = [new Css.Str(""), new Css.Str("")];
-        } else if (
-          quotesVal === Css.ident.auto ||
-          quotesVal === Css.ident.initial
-        ) {
-          this.quotes = [
-            new Css.Str("\u201c"),
-            new Css.Str("\u201d"),
-            new Css.Str("\u2018"),
-            new Css.Str("\u2019"),
-          ];
-          // FIXME: quotes:auto should be based on the content language
-        } else if (quotesVal instanceof Css.SpaceList) {
-          this.quotes = (quotesVal as Css.SpaceList).values as Css.Str[];
-        }
-      }
-    }
+    const quotes = resolveQuotes(
+      getProp(baseStyle, "quotes")?.evaluate(this.context),
+      this.quotes,
+    );
+    const itemToPushLast =
+      quotes === this.quotes ? null : new QuotesScopeItem(this.quotes);
+    this.quotes = quotes;
     this.pushCounters(baseStyle, baseStyle);
     const id =
       this.currentId || this.currentXmlId || element.getAttribute("name") || "";
@@ -6215,6 +6370,9 @@ export class CascadeInstance {
     // process CSS running elements
     this.setRunningElement(baseStyle, elementOffset);
 
+    // process CSS bookmark properties
+    this.setBookmark(baseStyle, element, elementOffset);
+
     if (itemToPushLast) {
       this.stack[this.stack.length - 2].push(itemToPushLast);
     }
@@ -6354,12 +6512,18 @@ export class CascadeInstance {
 
     // Extract allowed ::marker properties to CSS custom properties
     for (const propName of CascadeInstance.markerAllowedProps) {
-      const prop = pseudoProps[propName] as CascadeValue;
-      if (prop) {
-        const val = prop.evaluate(this.context, propName);
-        if (val && !Css.isDefaultingValue(val)) {
-          elementStyle[`--viv-marker-${propName}`] = new CascadeValue(val, 0);
+      let val: Css.Val | null;
+      if (propName === "white-space") {
+        val = this.getMarkerWhiteSpaceValue(pseudoProps, element, elementStyle);
+      } else {
+        const prop = pseudoProps[propName] as CascadeValue;
+        if (!prop) {
+          continue;
         }
+        val = prop.evaluate(this.context, propName);
+      }
+      if (val && !Css.isDefaultingValue(val)) {
+        elementStyle[`--viv-marker-${propName}`] = new CascadeValue(val, 0);
       }
     }
 
@@ -6381,6 +6545,50 @@ export class CascadeInstance {
         );
       }
     }
+  }
+
+  /**
+   * Resolve the white-space shorthand value for the native ::marker polyfill.
+   * white-space is expanded into longhands, but ::marker only supports the
+   * white-space shorthand, so map the expanded values back to a legacy keyword
+   * when possible.
+   */
+  private getMarkerWhiteSpaceValue(
+    pseudoProps: ElementStyle,
+    element: Element,
+    elementStyle: ElementStyle,
+  ): Css.Val | null {
+    if (
+      !pseudoProps["white-space-collapse"] &&
+      !pseudoProps["text-wrap-mode"]
+    ) {
+      return null;
+    }
+    const collapse = this.resolvePseudoelementInheritedPropertyValue(
+      pseudoProps,
+      "white-space-collapse",
+      element,
+      elementStyle,
+    );
+    const wrap = this.resolvePseudoelementInheritedPropertyValue(
+      pseudoProps,
+      "text-wrap-mode",
+      element,
+      elementStyle,
+    );
+    if (
+      !collapse ||
+      !wrap ||
+      Css.isDefaultingValue(collapse) ||
+      Css.isDefaultingValue(wrap)
+    ) {
+      return null;
+    }
+    const value = Vtree.legacyWhiteSpaceValue(
+      collapse.toString(),
+      wrap.toString(),
+    );
+    return value ? Css.getName(value) : null;
   }
 
   /**
@@ -6498,14 +6706,39 @@ export class CascadeInstance {
    */
   applyVarFilter(elementStyles: ElementStyle[], element: Element | null): void {
     const elementStyle = elementStyles[0];
-    const sourceElementStyles = elementStyles.map((style) => ({ ...style }));
     const LIMIT_LOOP = 32; // prevent cyclic or too deep dependency
     const propsLH: ElementStyle = {}; // for shorthand -> longhand cascade
     const pendingPseudoMap = getStyleMap(elementStyle, "_pseudos");
     const propNames = Object.keys(elementStyle).filter(isPropName);
+    // The custom properties are resolved against the values before the
+    // substitution, which modifies elementStyle. The snapshot is used only for
+    // them, so it is not made for an element without custom properties (most
+    // elements; this runs for every element).
+    const sourceElementStyles = propNames.some((name) =>
+      Css.isCustomPropName(name),
+    )
+      ? elementStyles.map((style) => ({ ...style }))
+      : elementStyles;
+
+    // Merge a longhand that was also set by a shorthand with var().
+    const mergeIntoLonghand = (name: string): void => {
+      if (propsLH[name]) {
+        const av = getProp(elementStyle, name);
+        if (av && av.value !== Css.empty) {
+          setPropCascadeValue(propsLH, name, av, this.context);
+        }
+      }
+    };
 
     const applyVarFilterToProperty = (name: string): void => {
       const cascVal = getProp(elementStyle, name);
+      if (!containsVar(cascVal.value)) {
+        // Nothing to substitute: the visitor below would return the value
+        // as it is. Skipping it avoids its allocations for every property of
+        // every element.
+        mergeIntoLonghand(name);
+        return;
+      }
       let value = cascVal.value;
       const lookupElementStyles = Css.isCustomPropName(name)
         ? sourceElementStyles
@@ -6560,13 +6793,18 @@ export class CascadeInstance {
           .getShorthand(name, value)
           ?.clone(this.scope);
         if (shorthand) {
-          if (Css.isDefaultingValue(value)) {
+          const setLonghands = (
+            getLonghandValue: (nameLH: string) => Css.Val,
+          ): void => {
             for (const nameLH of shorthand.propList) {
-              const avLH = cascVal.withValue(value);
+              const avLH = cascVal.withValue(getLonghandValue(nameLH));
               const tvLH = getProp(elementStyle, nameLH);
               setProp(propsLH, nameLH, cascadeValues(this.context, tvLH, avLH));
             }
             delete elementStyle[name];
+          };
+          if (Css.isDefaultingValue(value)) {
+            setLonghands(() => value);
           } else {
             // The var()-substituted value may have complex structure
             // (e.g. SpaceList in SpaceList) that ShorthandValidator
@@ -6579,34 +6817,26 @@ export class CascadeInstance {
             );
             if (valueSH) {
               valueSH.visit(shorthand);
-              if (!shorthand.error) {
-                for (const nameLH of shorthand.propList) {
-                  const avLH = cascVal.withValue(
-                    shorthand.values[nameLH] ??
-                      this.validatorSet.defaultValues.get(nameLH) ??
-                      Css.ident.initial,
-                  );
-                  const tvLH = getProp(elementStyle, nameLH);
-                  setProp(
-                    propsLH,
-                    nameLH,
-                    cascadeValues(this.context, tvLH, avLH),
-                  );
-                }
-                delete elementStyle[name];
-              }
+            }
+            if (valueSH && !shorthand.error) {
+              setLonghands(
+                (nameLH) =>
+                  shorthand.values[nameLH] ??
+                  this.validatorSet.defaultValues.get(nameLH) ??
+                  Css.ident.initial,
+              );
+            } else {
+              // An invalid value at computed-value time makes the shorthand
+              // unset every longhand, overriding earlier declarations at the
+              // shorthand's cascade priority.
+              setLonghands(() => Css.ident.unset);
             }
           }
         } else {
           elementStyle[name] = cascVal.withValue(value);
         }
       }
-      if (propsLH[name]) {
-        const av = getProp(elementStyle, name);
-        if (av && av.value !== Css.empty) {
-          setPropCascadeValue(propsLH, name, av, this.context);
-        }
-      }
+      mergeIntoLonghand(name);
     };
 
     for (const name in elementStyle) {
@@ -7087,9 +7317,9 @@ export class CascadeParserHandler
       this.specificity += 1;
     }
     if (name && ns) {
-      this.chain.push(new CheckNSTagAction(ns, name.toLowerCase()));
+      this.chain.push(new CheckNSTagAction(ns, name));
     } else if (name) {
-      this.chain.push(new CheckLocalNameAction(name.toLowerCase()));
+      this.chain.push(new CheckLocalNameAction(name));
     } else {
       this.chain.push(new CheckNamespaceAction(ns as string));
     }
@@ -8206,15 +8436,48 @@ export function parseStyleAttribute(
   validatorSet: CssValidator.ValidatorSet,
   baseURL: string,
   styleAttrValue: string,
+  documentURL: string | null = null,
 ): ElementStyle {
   const handler = new PropertyParserHandler(scope, validatorSet);
   const tokenizer = new CssTokenizer.Tokenizer(styleAttrValue, handler);
   try {
-    CssParser.parseStyleAttribute(tokenizer, handler, baseURL);
+    CssParser.parseStyleAttribute(tokenizer, handler, baseURL, documentURL);
   } catch (err) {
     Logging.logger.warn(err, "Style attribute parse error:");
   }
   return handler.elementStyle;
+}
+
+export function resolveWritingMode(
+  cascaded: { [key: string]: CascadeValue },
+  context: Exprs.Context,
+  inherited: string,
+): string {
+  const value = cascaded["writing-mode"]?.evaluate(context, "writing-mode");
+  // Custom-property substitution preserves casing and can introduce values
+  // that are invalid at computed-value time for this inherited property.
+  if (!value?.isIdent()) return inherited;
+  const mode = value.toString().toLowerCase();
+  switch (mode) {
+    case "initial":
+    case "lr":
+    case "rl":
+    case "lr-tb":
+    case "rl-tb":
+      return "horizontal-tb";
+    case "tb":
+    case "tb-rl":
+      return "vertical-rl";
+    case "horizontal-tb":
+    case "vertical-rl":
+    case "vertical-lr":
+    case "sideways-rl":
+    case "sideways-lr":
+      return mode;
+    default:
+      // Includes inherit, unset, rollback keywords and invalid substitutions.
+      return inherited;
+  }
 }
 
 export function isVertical(
@@ -8222,19 +8485,13 @@ export function isVertical(
   context: Exprs.Context,
   vertical: boolean,
 ): boolean {
-  const writingModeCasc = cascaded["writing-mode"];
-  if (writingModeCasc) {
-    const writingMode = writingModeCasc.evaluate(context, "writing-mode");
-    if (
-      writingMode &&
-      writingMode !== Css.ident.inherit &&
-      writingMode !== Css.ident.unset &&
-      !Css.isRollbackValue(writingMode)
-    ) {
-      return writingMode === Css.ident.vertical_rl;
-    }
-  }
-  return vertical;
+  return CssLogicalUtil.isVertical(
+    resolveWritingMode(
+      cascaded,
+      context,
+      vertical ? "vertical-rl" : "horizontal-tb",
+    ),
+  );
 }
 
 export function isRtl(
@@ -8321,6 +8578,30 @@ export function mergeStyle(
   }
 }
 
+const writingModeCouplingMaps = new Map<string, { [key: string]: string }>();
+
+export function getCouplingMap(
+  writingMode: string,
+  rtl: boolean,
+): { [key: string]: string } {
+  const direction = rtl ? "rtl" : "ltr";
+  const key = `${writingMode}:${direction}`;
+  const cached = writingModeCouplingMaps.get(key);
+  if (cached) return cached;
+  const sideMap = Object.fromEntries(
+    ["block-start", "block-end", "inline-start", "inline-end"].map((side) => [
+      side,
+      CssLogicalUtil.toPhysical(side, writingMode, direction),
+    ]),
+  );
+  const map = buildCouplingMap(sideMap, {
+    "block-size": CssLogicalUtil.isVertical(writingMode) ? "width" : "height",
+    "inline-size": CssLogicalUtil.isVertical(writingMode) ? "height" : "width",
+  });
+  writingModeCouplingMaps.set(key, map);
+  return map;
+}
+
 /**
  * Convert logical properties to physical ones, taking specificity into account.
  * @param src Source properties map
@@ -8333,19 +8614,19 @@ export function mergeStyle(
 export const convertToPhysical = <T>(
   src: { [key: string]: CascadeValue },
   dest: { [key: string]: T },
-  vertical: boolean,
+  vertical: boolean | string,
   rtl: boolean,
   leftPageSide: boolean,
   transform: (p1: string, p2: CascadeValue) => T,
 ) => {
   // for logical properties
-  const couplingMap1 = vertical
-    ? rtl
-      ? couplingMapVertRtl
-      : couplingMapVert
-    : rtl
-      ? couplingMapHorRtl
-      : couplingMapHor;
+  const writingMode =
+    typeof vertical === "string"
+      ? vertical
+      : vertical
+        ? "vertical-rl"
+        : "horizontal-tb";
+  const couplingMap1 = getCouplingMap(writingMode, rtl);
 
   // for margin-inside/outside properties
   const couplingMap2 = leftPageSide
@@ -8401,6 +8682,32 @@ export const convertToPhysical = <T>(
 /**
  * Convert var() to its value
  */
+class VarFinder extends Css.Visitor {
+  found = false;
+
+  override visitFunc(func: Css.Func): Css.Val | null {
+    if (func.name === "var") {
+      this.found = true;
+      return null;
+    }
+    return super.visitFunc(func);
+  }
+}
+
+/** Whether a value contains var(), cached for the shared parsed values. */
+const containsVarCache = new WeakMap<Css.Val, boolean>();
+
+function containsVar(value: Css.Val): boolean {
+  let found = containsVarCache.get(value);
+  if (found === undefined) {
+    const finder = new VarFinder();
+    value.visit(finder);
+    found = finder.found;
+    containsVarCache.set(value, found);
+  }
+  return found;
+}
+
 export class VarFilterVisitor extends Css.FilterVisitor {
   private resolvingCustomProperties = [] as string[];
   private varResolutionState = { cycleMembers: new Set<string>() };

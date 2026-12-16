@@ -18,6 +18,7 @@
 import * as Base from "../../../src/vivliostyle/base";
 import * as RubyEmphasis from "../../../src/vivliostyle/ruby-emphasis";
 import * as Layout from "../../../src/vivliostyle/layout";
+import * as LayoutHelper from "../../../src/vivliostyle/layout-helper";
 import * as Css from "../../../src/vivliostyle/css";
 import * as CssCascade from "../../../src/vivliostyle/css-cascade";
 import * as CssParser from "../../../src/vivliostyle/css-parser";
@@ -31,6 +32,13 @@ function paragraph() {
     '<span style="text-emphasis: sesame">文字</span><br><span style="text-emphasis: sesame">文字</span>';
   DomUtil.getDummyContainer().appendChild(element);
   return element;
+}
+
+// WebKit recognizes the ruby display values only on native ruby elements, so
+// the view generation renders CSS ruby spans as those elements there.
+function cssRubyTag(display) {
+  if (Base.browserType !== "webkit") return "span";
+  return { ruby: "ruby", "ruby-base": "rb", "ruby-text": "rt" }[display];
 }
 
 function measuredLayout(
@@ -69,6 +77,51 @@ describe("ruby and emphasis boundary leading", () => {
   const startLeading = Base.browserType === "firefox" ? null : "7";
   const startMargin = Base.browserType === "firefox" ? "" : "-7px";
   const emphasisEnabled = Base.browserType === "chromium";
+  // The fixtures write annotation styles directly (e.g. insertAdjacentHTML),
+  // not through Base.setCSSProperty() as the view generation does, so the
+  // document is registered as annotated for each spec.
+  beforeEach(() => {
+    Base.markAnnotatedDocument(document);
+  });
+
+  it("registers documents in which emphasis styles are set", () => {
+    const doc = document.implementation.createHTMLDocument("");
+    const element = doc.createElement("span");
+    doc.body.appendChild(element);
+    Base.setCSSProperty(element, "color", "red");
+    expect(Base.isAnnotatedDocument(doc)).toBe(false);
+    Base.setCSSProperty(element, "text-emphasis-style", "sesame");
+    expect(Base.isAnnotatedDocument(doc)).toBe(true);
+
+    const doc2 = document.implementation.createHTMLDocument("");
+    const element2 = doc2.createElement("span");
+    doc2.body.appendChild(element2);
+    // [style*="text-emphasis"] also matches a value.
+    Base.setCSSProperty(element2, "--x", "text-emphasis");
+    expect(Base.isAnnotatedDocument(doc2)).toBe(true);
+  });
+
+  it("skips documents without annotations", () => {
+    const doc = document.implementation.createHTMLDocument("");
+    const root = doc.createElement("div");
+    root.setAttribute("data-vivliostyle-column", "true");
+    doc.body.appendChild(root);
+    const block = doc.createElement("p");
+    block.insertAdjacentHTML(
+      "beforeend",
+      '<span style="text-emphasis:sesame">文字</span>',
+    );
+    root.appendChild(block);
+    const layout = actualLayout();
+    spyOn(layout, "getElementComputedStyle").and.callThrough();
+    spyOn(layout, "getElementClientRect").and.callThrough();
+    RubyEmphasis.adjustAnnotationsForNodes(
+      [{ viewNode: block, inline: false }],
+      layout,
+    );
+    expect(layout.getElementComputedStyle).not.toHaveBeenCalled();
+    expect(layout.getElementClientRect).not.toHaveBeenCalled();
+  });
   it("maps both components of emphasis-position according to writing-mode", () => {
     expect(RubyEmphasis.emphasisSide("horizontal-tb", "under right")).toBe(
       "end",
@@ -154,10 +207,9 @@ describe("ruby and emphasis boundary leading", () => {
   });
 
   it("compensates CSS ruby spans like native ruby elements", () => {
-    const element = document.createElement("span");
+    const element = document.createElement(cssRubyTag("ruby"));
     element.style.cssText = "display: ruby; font: 20px/34px serif";
-    element.innerHTML =
-      '<span style="display: ruby-base">ルビ</span><span style="display: ruby-text; font-size: 50%; line-height: 1">るび</span>';
+    element.innerHTML = `<${cssRubyTag("ruby-base")} style="display: ruby-base">ルビ</${cssRubyTag("ruby-base")}><${cssRubyTag("ruby-text")} style="display: ruby-text; font-size: 50%; line-height: 1">るび</${cssRubyTag("ruby-text")}>`;
     DomUtil.getDummyContainer().appendChild(element);
     const text = element.lastElementChild;
     RubyEmphasis.prepareRubyAnnotation(text, element, rtStyle(), window);
@@ -276,11 +328,11 @@ describe("ruby and emphasis boundary leading", () => {
 
   function addRuby(root, position = "over", css = false) {
     const element = css
-      ? document.createElement("span")
+      ? document.createElement(cssRubyTag("ruby"))
       : document.createElement("ruby");
     element.style.cssText = `display:ruby;ruby-position:${position}`;
     element.innerHTML = css
-      ? '<span style="display:ruby-base">文字</span><span style="display:ruby-text;font-size:50%;line-height:1">もじ</span>'
+      ? `<${cssRubyTag("ruby-base")} style="display:ruby-base">文字</${cssRubyTag("ruby-base")}><${cssRubyTag("ruby-text")} style="display:ruby-text;font-size:50%;line-height:1">もじ</${cssRubyTag("ruby-text")}>`
       : '文字<rt style="font-size:50%;line-height:1">もじ</rt>';
     root.appendChild(element);
     RubyEmphasis.prepareRubyAnnotation(
@@ -784,6 +836,38 @@ describe("ruby and emphasis boundary leading", () => {
     }
   });
 
+  it("measures the edge of a text node without a parent element", () => {
+    // A text node directly in a shadow root has no parentElement, which
+    // calculateEdge() passes on to adjustRubyEndRects().
+    const host = document.createElement("div");
+    host.style.cssText = "font: 20px/34px serif";
+    DomUtil.getDummyContainer().appendChild(host);
+    try {
+      const text = document.createTextNode("text");
+      host.attachShadow({ mode: "open" }).appendChild(text);
+      expect(text.parentElement).toBeNull();
+      const edge = LayoutHelper.calculateEdge(
+        { viewNode: text, after: true, inline: true, parent: null },
+        actualLayout(),
+        0,
+        false,
+      );
+      expect(edge).toEqual(jasmine.any(Number));
+      const rect = {
+        top: 0,
+        bottom: 40,
+        left: 0,
+        right: 40,
+        width: 40,
+        height: 40,
+      };
+      RubyEmphasis.adjustRubyEndRects([rect], null, false);
+      expect(rect.bottom).toBe(40);
+    } finally {
+      host.remove();
+    }
+  });
+
   it("does not let previously prepared end metadata escape from non-root columns", () => {
     const root = column();
     const nested = document.createElement("div");
@@ -1043,10 +1127,23 @@ describe("ruby and emphasis boundary leading", () => {
       addRuby(block, "under");
       const before = root.style.cssText;
       RubyEmphasis.adjustAnnotationsForNodes(nodes(block), actualLayout());
+      // WebKit keeps the size and disables the browser's column breaking
+      // instead, which the column layout unsets after the break is found.
+      const webkit = Base.browserType === "webkit";
       expect(
         mode === "horizontal-tb" ? root.style.height : root.style.width,
-      ).toBe(mode === "horizontal-tb" ? "211px" : "307px");
+      ).toBe(
+        mode === "horizontal-tb"
+          ? webkit
+            ? "204px"
+            : "211px"
+          : webkit
+            ? "300px"
+            : "307px",
+      );
+      expect(root.style.columnCount).toBe(webkit ? "auto" : "");
       RubyEmphasis.finishAnnotationLayout(root, actualLayout());
+      LayoutHelper.unsetBrowserColumnBreaking(root);
       expect(root.style.cssText).toBe(before);
     }
   });

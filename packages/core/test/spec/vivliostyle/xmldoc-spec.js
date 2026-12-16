@@ -79,6 +79,145 @@ describe("xml-doc", function () {
         var e = holder.getElement("http://example.com/doc.html#baz");
         expect(e instanceof Element).toBe(true);
       });
+
+      it("returns an element by the id generated for a CSS bookmark", function () {
+        var doc = new DOMParser().parseFromString(
+          "<foo><bar></bar><baz></baz></foo>",
+          "text/xml",
+        );
+        var holder = new adapt_xmldoc.XMLDocHolder(null, url, doc);
+        var baz = doc.querySelector("baz");
+        var id = adapt_base.bookmarkIdPrefix + holder.getElementOffset(baz);
+
+        // Not found unless the id is generated for the element.
+        expect(holder.getElement("foobar#" + id)).toBeFalsy();
+
+        adapt_base.setGeneratedId(baz, id);
+        expect(holder.getElement("foobar#" + id)).toBe(baz);
+        // The generated id is not set on the source element.
+        expect(baz.hasAttribute("id")).toBe(false);
+        // A suffix added to avoid an id used in the document is accepted.
+        adapt_base.setGeneratedId(baz, id + "-1");
+        expect(holder.getElement("foobar#" + id + "-1")).toBe(baz);
+        expect(holder.getElement("foobar#" + id)).toBeFalsy();
+        // An id with a wrong offset is not resolved.
+        expect(
+          holder.getElement("foobar#" + adapt_base.bookmarkIdPrefix + "0"),
+        ).toBeFalsy();
+      });
+    });
+
+    describe("baseURL and resolveURL", function () {
+      var docURL = "http://example.com/book/index.html";
+
+      function holderFor(html) {
+        var doc = new DOMParser().parseFromString(html, "text/html");
+        return new adapt_xmldoc.XMLDocHolder(null, docURL, doc);
+      }
+
+      it("uses the document URL without a base element", function () {
+        var holder = holderFor("<p>no base</p>");
+        expect(holder.baseURL).toBe(docURL);
+        expect(holder.resolveURL("img/a.png")).toBe(
+          "http://example.com/book/img/a.png",
+        );
+      });
+
+      it("resolves the href of the first base element with an href against the document URL", function () {
+        var holder = holderFor(
+          "<head><base target='_blank'><base href='assets/'>" +
+            "<base href='other/'></head><body><img src='a.png'></body>",
+        );
+        expect(holder.baseURL).toBe("http://example.com/book/assets/");
+        expect(holder.resolveURL("a.png")).toBe(
+          "http://example.com/book/assets/a.png",
+        );
+        expect(holder.resolveURL("../b.png")).toBe(
+          "http://example.com/book/b.png",
+        );
+        expect(holder.resolveURL("/c.png")).toBe("http://example.com/c.png");
+        expect(holder.resolveURL("https://example.org/d.png")).toBe(
+          "https://example.org/d.png",
+        );
+      });
+
+      it("keeps fragment-only URLs in the document", function () {
+        var holder = holderFor(
+          "<head><base href='http://example.org/'></head><body></body>",
+        );
+        expect(holder.baseURL).toBe("http://example.org/");
+        expect(holder.resolveURL("#note")).toBe(docURL + "#note");
+        expect(holder.resolveURL("chap2.html#note")).toBe(
+          "http://example.org/chap2.html#note",
+        );
+      });
+
+      it("ignores a base URL that cannot be used", function () {
+        expect(
+          holderFor("<head><base href='javascript:void(0)'></head>").baseURL,
+        ).toBe(docURL);
+        expect(
+          holderFor("<head><base href='data:text/plain,a'></head>").baseURL,
+        ).toBe(docURL);
+        expect(holderFor("<head><base href=''></head>").baseURL).toBe(docURL);
+        expect(
+          holderFor("<head><base href='https://[bad]/'></head>").baseURL,
+        ).toBe(docURL);
+      });
+
+      it("normalizes the base URL", function () {
+        var holder = holderFor("<head><base href='sub/..'></head>");
+        expect(holder.baseURL).toBe("http://example.com/book/");
+        expect(holder.resolveURL("a.png")).toBe(
+          "http://example.com/book/a.png",
+        );
+        expect(holderFor("<head><base href='..'></head>").baseURL).toBe(
+          "http://example.com/",
+        );
+        expect(holderFor("<head><base href='?v=2'></head>").baseURL).toBe(
+          docURL + "?v=2",
+        );
+      });
+
+      it("keeps a root-relative base URL within the WPT mirror", function () {
+        var doc = new DOMParser().parseFromString(
+          "<head><base href='/css/support/'></head>",
+          "text/html",
+        );
+        var holder = new adapt_xmldoc.XMLDocHolder(
+          null,
+          "https://raw.githack.com/web-platform-tests/wpt/master/css/a/test.html",
+          doc,
+        );
+        expect(holder.baseURL).toBe(
+          "https://raw.githack.com/web-platform-tests/wpt/master/css/support/",
+        );
+      });
+
+      it("finds the base element in an XHTML document", function () {
+        var doc = new DOMParser().parseFromString(
+          "<html xmlns='http://www.w3.org/1999/xhtml'><head>" +
+            "<base href='assets/'/></head><body/></html>",
+          "application/xhtml+xml",
+        );
+        var holder = new adapt_xmldoc.XMLDocHolder(null, docURL, doc);
+        expect(holder.baseURL).toBe("http://example.com/book/assets/");
+      });
+
+      it("resolves URLs in a source document with resolveURLInDocument", function () {
+        var holder = holderFor(
+          "<head><base href='assets/'></head><body></body>",
+        );
+        expect(
+          adapt_xmldoc.resolveURLInDocument("script.js", holder.document),
+        ).toBe("http://example.com/book/assets/script.js");
+        expect(adapt_xmldoc.getXMLDocHolder(holder.document)).toBe(holder);
+        // A document without a holder resolves against its own base URL.
+        var otherDoc = new DOMParser().parseFromString("<p></p>", "text/html");
+        expect(adapt_xmldoc.resolveURLInDocument("script.js", otherDoc)).toBe(
+          new URL("script.js", otherDoc.baseURI).href,
+        );
+      });
     });
   });
 

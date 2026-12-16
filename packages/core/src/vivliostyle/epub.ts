@@ -36,7 +36,7 @@ import * as OPS from "./ops";
 import * as Plugin from "./plugin";
 import * as RubyRepeat from "./ruby-repeat";
 import * as SemanticFootnote from "./semantic-footnote";
-import { sleep, waitForFetchers } from "./task-util";
+import { waitForFetchers } from "./task-util";
 import * as Toc from "./toc";
 import * as Vgen from "./vgen";
 import * as Vtree from "./vtree";
@@ -302,18 +302,15 @@ export class EPUBDocStore extends OPS.OPSDocStore {
     const manifestLink = doc.querySelector(
       "link[rel='publication'],link[rel='manifest'][type='application/webpub+json']",
     );
-    if (manifestLink) {
-      const href = manifestLink.getAttribute("href");
-      if (href?.startsWith("#")) {
+    const href = manifestLink?.getAttribute("href");
+    if (href) {
+      if (href.startsWith("#")) {
         const manifestObj = Base.stringToJSON(
           doc.getElementById(href.slice(1)).textContent,
         );
         return OPFDoc.fromWebPubManifest(this, url, manifestObj, doc);
       }
-      const manifestUrl = Base.resolveURL(
-        manifestLink.getAttribute("href"),
-        url,
-      );
+      const manifestUrl = xmldoc.resolveURL(href);
       const manifestObj = await this.loadAsJSON(
         manifestUrl,
         true,
@@ -807,6 +804,21 @@ function getPathFromURL(url: string, pubURL: string): string | null {
   }
 }
 
+/**
+ * Get the link relations of a publication manifest item, lowercased. The `rel`
+ * property may be a string or an array of strings.
+ */
+function getLinkRelations(itemObj: Base.JSON): string[] {
+  if (!itemObj || typeof itemObj !== "object") {
+    return [];
+  }
+  const rel = itemObj.rel;
+  return (Array.isArray(rel) ? rel : [rel])
+    .filter((r) => typeof r === "string")
+    .flatMap((r: string) => r.trim().toLowerCase().split(/\s+/))
+    .filter((r) => r);
+}
+
 export class OPFDoc {
   opfXML: XmlDoc.XMLDocHolder;
   items: OPFItem[];
@@ -821,6 +833,13 @@ export class OPFDoc {
   epageCountCallback: ((p1: number) => void) | null = null;
   metadata: Meta = {};
   toc: OPFItem | null = null;
+  /**
+   * True if the navigation document is specified in the EPUB package
+   * document or in the publication manifest. Otherwise `toc` is a document
+   * that may contain a TOC, found heuristically, and the CSS bookmarks take
+   * precedence over it.
+   */
+  tocSpecified: boolean = false;
   cover: OPFItem | null = null;
   fallbackMap: { [key: string]: string } = {};
   pageProgression: Constants.PageProgression | null = null;
@@ -1026,6 +1045,7 @@ export class OPFDoc {
       itemMapByPath,
     });
     opf.toc = toc;
+    opf.tocSpecified = !!toc;
     opf.cover = cover;
     opf.fallbackMap = fallbackMap;
     const pageProgressionAttr = pkg
@@ -1270,6 +1290,11 @@ export class OPFDoc {
       manifestObj["readingOrder"] = [primaryEntryReadingOrderURL];
 
       // Find TOC in the primary entry (X)HTML
+      // The holder knows the document URL after a redirect.
+      const holder = XmlDoc.getXMLDocHolder(doc);
+      const docBaseURL =
+        holder?.baseURL ?? XmlDoc.getDocumentBaseURL(doc, pubURL);
+      const docURL = holder ? Base.stripFragment(holder.url) : null;
       for (const anchorElem of Toc.findTocAnchorElements(doc)) {
         const href = anchorElem.getAttribute("href");
         if (/^(https?:)?\/\//.test(href)) {
@@ -1281,8 +1306,12 @@ export class OPFDoc {
           continue;
         }
         const hrefNoFragment = Base.stripFragment(
-          Base.resolveURL(href, pubURL),
+          Base.resolveURL(href, href.startsWith("#") ? pubURL : docBaseURL),
         );
+        if (hrefNoFragment === docURL) {
+          // A link back to the primary entry loaded through a redirect
+          continue;
+        }
         const path = getPathFromURL(hrefNoFragment, pubURL);
         const url = path !== null ? encodeURLPath(path) : hrefNoFragment;
         if (!manifestObj["readingOrder"].includes(url)) {
@@ -1292,8 +1321,10 @@ export class OPFDoc {
     }
 
     const params: OPFItemParam[] = [];
+    const styleSheets: OPS.StyleSheetParam[] = [];
     let itemCount = 0;
     let tocFound = -1;
+    const baseUrl = manifestUrl ? manifestUrl.replace(/\/[^/]+$/, "/") : pubURL;
     [manifestObj["readingOrder"], manifestObj["resources"]].forEach(
       (readingOrderOrResources) => {
         if (readingOrderOrResources instanceof Array) {
@@ -1310,37 +1341,62 @@ export class OPFDoc {
                 : itemObj.encodingFormat ||
                   (itemObj.href && itemObj.type) ||
                   "";
+            const rels = getLinkRelations(itemObj);
             if (
               isInReadingOrder ||
               encodingFormat === "text/html" ||
               encodingFormat === "application/xhtml+xml" ||
               (!encodingFormat &&
-                itemObj.rel !== "stylesheet" &&
+                !rels.includes("stylesheet") &&
                 /(^|\/)([^/]+\.(x?html|htm|xht)|[^/.]*)([#?]|$)/.test(url))
             ) {
-              const baseUrl = manifestUrl
-                ? manifestUrl.replace(/\/[^/]+$/, "/")
-                : pubURL;
               const param = {
                 url: Base.resolveURL(Base.convertSpecialURL(url), baseUrl),
                 index: itemCount++,
                 startPage: null,
                 skipPagesBefore: null,
               };
-              if (itemObj.rel === "contents" && tocFound === -1) {
+              if (rels.includes("contents") && tocFound === -1) {
                 tocFound = param.index;
               }
               params.push(param);
+            } else if (
+              url &&
+              rels.includes("stylesheet") &&
+              !rels.includes("alternate") &&
+              (!encodingFormat ||
+                encodingFormat.split(";")[0].trim().toLowerCase() ===
+                  "text/css")
+            ) {
+              // Publication manifest extension: a resource with
+              // `"rel": "stylesheet"` is applied to every document in the
+              // reading order, as if `<link rel="stylesheet">` were appended
+              // after the author style sheets of the document. (Issue #1588)
+              const styleSheetUrl = Base.resolveURL(
+                Base.convertSpecialURL(url),
+                baseUrl,
+              );
+              if (!styleSheets.some((sheet) => sheet.url === styleSheetUrl)) {
+                styleSheets.push({ url: styleSheetUrl });
+              }
             }
           });
         }
       },
     );
+    const readingOrderCount = manifestObj["readingOrder"]?.length ?? 0;
+    if (styleSheets.length) {
+      await store.setPublicationStyleSheets(
+        styleSheets,
+        params.slice(0, readingOrderCount).map((param) => param.url),
+      );
+    }
     const opf = await OPFDoc.fromChapters(store, pubURL, params);
     opf.pageProgression = pageProgression;
     opf.metadata = metadata;
     if (tocFound !== -1) {
       opf.toc = opf.items[tocFound];
+      opf.tocSpecified = true;
     }
 
     if (!opf.toc) {
@@ -1350,7 +1406,6 @@ export class OPFDoc {
     }
 
     // remove items not in readingOrder (Issue #1257)
-    const readingOrderCount = manifestObj["readingOrder"]?.length;
     if (readingOrderCount && readingOrderCount < opf.items.length) {
       opf.items.splice(readingOrderCount);
     }
@@ -1537,6 +1592,7 @@ export class OPFView implements Vgen.CustomRendererFactory {
   tocAutohide: boolean = false;
   tocVisible: boolean = false;
   tocView?: Toc.TOCView;
+  private bookmarksTocVersion: number = -1;
   private deferredReferencePages: DeferredReferencePage[] = [];
   private resolvingDeferredReferences: boolean = false;
   private processedDeferredReferencePages: Map<
@@ -1546,6 +1602,9 @@ export class OPFView implements Vgen.CustomRendererFactory {
   private deferredFollowingSpineRelayoutStart: number | null = null;
   private deferredPageReplacements = new Map<number, Vtree.Page[]>();
   private relayoutingFollowingSpines: boolean = false;
+  // Spine items whose growth has made the later spine items laid out again
+  // for the changed sides of their pages (Issue #2314).
+  private spinesGrownToOtherSide = new Set<number>();
   private relayoutingFollowingSpineStart: number | null = null;
   private renderingAllPages: boolean = false;
   private paginationProgress = {
@@ -1568,6 +1627,7 @@ export class OPFView implements Vgen.CustomRendererFactory {
       p2: { [key: string]: { width: number; height: number } },
       p3: number,
       p4: number,
+      p5?: HTMLElement,
     ) => any,
     cmykReserveMap?: CmykStore.CmykReserveMapEntry[],
     public readonly pageSheetSizeTruncator: (
@@ -1577,6 +1637,8 @@ export class OPFView implements Vgen.CustomRendererFactory {
     this.pref = Exprs.clonePreferences(pref);
     this.clientLayout = new Vgen.DefaultClientLayout(viewport);
     this.counterStore = new Counters.CounterStore(opf.documentURLTransformer);
+    this.counterStore.pageContainerLookup = (spineIndex, pageIndex) =>
+      this.spineItems[spineIndex]?.pages[pageIndex]?.container ?? null;
     this.cmykStore = new CmykStore.CmykStore();
     if (cmykReserveMap?.length) {
       this.cmykStore.registerCmykReserveMap(cmykReserveMap);
@@ -1725,6 +1787,7 @@ export class OPFView implements Vgen.CustomRendererFactory {
       viewItem.instance.pageSheetSize,
       viewItem.item.spineIndex,
       viewItem.instance.pageNumberOffset + pageIndex,
+      page.container,
     );
   }
 
@@ -1736,6 +1799,26 @@ export class OPFView implements Vgen.CustomRendererFactory {
       }
     }
     return count;
+  }
+
+  /**
+   * Returns the index in the publication of the first page of the spine item,
+   * or null if a preceding spine item is not laid out.
+   */
+  private getSpinePageOffset(spineIndex: number): number | null {
+    let offset = 0;
+    for (let index = 0; index < spineIndex; index++) {
+      const viewItem = this.spineItems[index];
+      if (!viewItem) {
+        return null;
+      }
+      // Count a pending page that is not rendered yet too.
+      offset += Math.max(
+        viewItem.pages.length,
+        viewItem.layoutPositions.length,
+      );
+    }
+    return offset;
   }
 
   private getRenderedPageSizeCount(): number {
@@ -2075,7 +2158,12 @@ export class OPFView implements Vgen.CustomRendererFactory {
       nextLayoutPosition.highestSeenOffset !==
         previousLayoutPosition.highestSeenOffset ||
       offsetChanged ||
-      hasActivePageFloatState;
+      hasActivePageFloatState ||
+      // e.g. a table continued on the next page with other column widths
+      // (Issue #2346)
+      !nextLayoutPosition.hasSameFormattingContextLayouts(
+        previousLayoutPosition,
+      );
     const inCounterResolveScope = this.isInCounterResolveScope();
     const relayoutDecision = this.evaluateNextPageRelayout(
       oldPage,
@@ -2133,7 +2221,24 @@ export class OPFView implements Vgen.CustomRendererFactory {
       if (refs.refs.length === 0) {
         continue;
       }
+      const firstInvalidSpine = this.deferredFollowingSpineRelayoutStart;
+      if (firstInvalidSpine != null && refs.spineIndex >= firstInvalidSpine) {
+        // The page is laid out again with its spine item, which resolves
+        // the references again (see relayoutDeferredFollowingSpines). Laying
+        // out the stale page now would record moves of the targets on it,
+        // which can hold them on a wrong page (Issue #2371).
+        continue;
+      }
+      // Loading the spine item sets the page-based counters to continue
+      // from the preceding spine item. Keep the counters of the page being
+      // resolved.
+      const countersBeforeLoad = this.spineItems[refs.spineIndex]
+        ? null
+        : cloneCounterValues(this.counterStore.currentPageCounters);
       const targetViewItem = await this.getPageViewItem(refs.spineIndex);
+      if (countersBeforeLoad) {
+        this.counterStore.currentPageCounters = countersBeforeLoad;
+      }
       if (!targetViewItem) {
         continue;
       }
@@ -2257,9 +2362,13 @@ export class OPFView implements Vgen.CustomRendererFactory {
       // context restoration to avoid using stale pre-rerender state.
       const hasActiveRootPageFloatLayoutContextAfterRerender =
         targetViewItem.instance.hasActiveRootPageFloatLayoutContext();
+      // In a later spine item, the pages of the target spine item are
+      // not laid out again by the caller: lay out the pending page even
+      // when it is for page floats deferred from the pages laid out
+      // again, or they are lost (Issue #2332).
       if (
         pendingLayoutPosition &&
-        !hasActiveRootPageFloatLayoutContextAfterRerender
+        (isCrossSpine || !hasActiveRootPageFloatLayoutContextAfterRerender)
       ) {
         // For cross-spine cases, save/restore counter state around the
         // pending page render and use the counter state saved before
@@ -2270,13 +2379,37 @@ export class OPFView implements Vgen.CustomRendererFactory {
           : null;
         if (isCrossSpine) {
           this.counterStore.currentPageCounters = counterStateAfterTargetRender;
+        } else {
+          // The global state after pop reflects the page that started
+          // the resolution, which may have been removed as a stale page
+          // when the rerender moved its content to an earlier page.
+          // Continue from the page before the pending page instead.
+          const lastPage = targetViewItem.pages[firstPendingPageIndex - 1];
+          const lastPageCounters =
+            lastPage && this.counterStore.getFinishedPageCounters(lastPage);
+          if (lastPageCounters) {
+            this.counterStore.currentPageCounters = lastPageCounters;
+          }
         }
         const pageCountBeforePending = firstPendingPageIndex;
-        await this.renderSinglePage(
-          targetViewItem,
-          pendingLayoutPosition,
-          signal,
-        );
+        // In a later spine item, lay out all the pending pages, e.g.
+        // for several page floats deferred from the pages laid out
+        // again, since nothing lays out the rest later (Issue #2332).
+        // In the same spine item, the caller lays out the rest.
+        let position: Vtree.LayoutPosition | null = pendingLayoutPosition;
+        for (;;) {
+          const pageCount = targetViewItem.pages.length;
+          await this.renderSinglePage(targetViewItem, position, signal);
+          position =
+            targetViewItem.layoutPositions[targetViewItem.pages.length] ?? null;
+          if (!(
+            isCrossSpine &&
+            position &&
+            targetViewItem.pages.length > pageCount
+          )) {
+            break;
+          }
+        }
         if (isCrossSpine) {
           this.markSpineItemCompleteIfReady(targetViewItem);
         }
@@ -2286,20 +2419,58 @@ export class OPFView implements Vgen.CustomRendererFactory {
         // Adjust those snapshots, shift the saved source-spine
         // counter state so subsequent pages start from the
         // corrected offset, and patch already-rendered
-        // target-counter DOM nodes in the expanded spine's pages.
+        // target-counter DOM nodes.
         const pageDelta = targetViewItem.pages.length - pageCountBeforePending;
         if (isCrossSpine && pageDelta > 0) {
-          this.counterStore.adjustPageCountersOfLaterSpines(
-            targetViewItem.item.spineIndex,
-            pageDelta,
-          );
+          // The pages of the later spine items have changed sides
+          // (see below): they are laid out again.
+          const relayoutFollowingSpines =
+            pageDelta % 2 !== 0 &&
+            !this.spinesGrownToOtherSide.has(targetViewItem.item.spineIndex);
+          // The targets in the later spine items have moved later,
+          // unless those are laid out again: then the pages and moves
+          // of the targets are recorded where they are laid out, since
+          // they may not move at all, e.g. when a blank page for a
+          // forced break to a left or right page is no longer needed.
+          // A shift would make the references to them change and this
+          // spine item shrink again, and the targets be held for
+          // moving back and forth (Issue #2352).
+          if (!relayoutFollowingSpines) {
+            this.counterStore.adjustPageCountersOfLaterSpines(
+              targetViewItem.item.spineIndex,
+              pageDelta,
+            );
+            this.counterStore.updateTargetSpinePageOffsets((spineIndex) =>
+              this.getSpinePageOffset(spineIndex),
+            );
+          }
+          // A patched value of a different size makes the layout
+          // of its page stale: lay out the pages with changed
+          // values again (Issue #2308).
+          const changedTargetIds = new Set<string>();
           this.counterStore.updateTargetCounterNodesInPages(
-            targetViewItem.pages,
+            this.getAllRenderedPages(),
+            changedTargetIds,
           );
+          this.counterStore.unresolveReferencesForTargets(changedTargetIds);
+          this.deferReferencesToTargets(changedTargetIds);
           this.updateEPageRangesAfterPageCountChange(
             targetViewItem,
             targetViewItem.pages.length,
           );
+          if (relayoutFollowingSpines) {
+            // The pages of the later spine items have changed
+            // sides: lay them out again, e.g. for a forced break
+            // to a left or right page or :left/:right page rules,
+            // instead of only shifting their page numbers
+            // (Issue #2314). Only once per spine item: the later
+            // spine items laid out on the other sides can make
+            // this one shrink again, and so on.
+            this.spinesGrownToOtherSide.add(targetViewItem.item.spineIndex);
+            this.deferFollowingSpinesForRelayout(
+              targetViewItem.item.spineIndex,
+            );
+          }
           // Adjust pageCounterStarts and page-counter DOM nodes
           // for all already-rendered later-spine viewItems so
           // their counter(page) margins show the corrected value
@@ -2316,6 +2487,7 @@ export class OPFView implements Vgen.CustomRendererFactory {
             this.counterStore.updatePageCounterNodesInPages(
               laterItem.pages,
               laterItem.pageCounterStarts,
+              pageDelta,
             );
           }
           // Shift the saved source-spine counter state so that
@@ -2349,23 +2521,34 @@ export class OPFView implements Vgen.CustomRendererFactory {
       );
     }
 
+    let currentPageIndex = pageIndex;
     if (!currentPage.container.parentElement) {
-      // page is replaced
-      currentPage = viewItem.pages[pageIndex];
+      // A recursive target-counter rerender can remove the current page
+      // when its content moves onto an earlier page. In that case the
+      // last surviving page contains the old page's start position.
+      currentPageIndex = Math.min(pageIndex, viewItem.pages.length - 1);
+      currentPage = viewItem.pages[currentPageIndex];
     }
     currentPage.isLastPage =
-      !nextLayoutPosition &&
+      !viewItem.layoutPositions[currentPageIndex + 1] &&
       viewItem.item.spineIndex === this.opf.spine.length - 1;
     if (currentPage.isLastPage) {
       this.counterStore.finishLastPage(this.viewport);
+    } else {
+      // Resolving the references of a page can lay out the following
+      // pages, up to the last page, before the page itself is laid out
+      // again (Issue #2310). While following spine items are rebuilt, the
+      // number of pages changes with each page; the other pages are
+      // updated once the rebuild is done.
+      this.counterStore.finishPageAfterLastPage(
+        this.viewport,
+        currentPage.container,
+        this.relayoutingFollowingSpines,
+      );
     }
     currentPage.container.setAttribute(
       "data-vivliostyle-page-index",
-      pageIndex,
-    );
-    currentPage.container.setAttribute(
-      "data-vivliostyle-spine-index",
-      currentPage.spineIndex,
+      currentPageIndex,
     );
     // The name of the page type (the `page` property), so that tools can tell
     // for each page which `@page` rules apply to it. Pages of the default type
@@ -2630,13 +2813,18 @@ export class OPFView implements Vgen.CustomRendererFactory {
     this.deferredPageReplacements.delete(spineIndex);
   }
 
-  private updateRetainedTargetCounters(): Set<string> {
+  private getAllRenderedPages(): Vtree.Page[] {
     const pages: Vtree.Page[] = [];
     for (const viewItem of this.spineItems) {
       if (viewItem) {
         pages.push(...viewItem.pages);
       }
     }
+    return pages;
+  }
+
+  private updateRetainedTargetCounters(): Set<string> {
+    const pages = this.getAllRenderedPages();
     const changedTargetIds = new Set<string>();
     this.counterStore.updateTargetCounterNodesInPages(pages, changedTargetIds);
     this.counterStore.updateTargetTextNodesInPages(pages, changedTargetIds);
@@ -2644,25 +2832,26 @@ export class OPFView implements Vgen.CustomRendererFactory {
     return changedTargetIds;
   }
 
-  private async resolveChangedRetainedTargetReferences(
+  /**
+   * Queue the pages of the targets for resolving their unresolved references,
+   * which lays out the source pages of the references again. Returns the
+   * first queued page, if any.
+   */
+  private deferReferencesToTargets(
     targetIds: Set<string>,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    const targetPages = new Map<
-      string,
-      {
-        viewItem: OPFViewItem;
-        page: Vtree.Page;
-        pageIndex: number;
-        nextLayoutPosition: Vtree.LayoutPosition | null;
-      }
-    >();
+  ): DeferredReferencePage | null {
+    const targetPages = new Map<string, DeferredReferencePage>();
     for (const id of targetIds) {
       const position = this.counterStore.pageIndicesById[id];
       if (!position) continue;
       const viewItem = this.spineItems[position.spineIndex];
       const page = viewItem?.pages[position.pageIndex];
       if (!viewItem || !page) continue;
+      // The value changed, so let the page be resolved again even if the
+      // active deferred drain has already processed it.
+      this.processedDeferredReferencePages
+        ?.get(viewItem)
+        ?.delete(position.pageIndex);
       const key = `${position.spineIndex}:${position.pageIndex}`;
       targetPages.set(key, {
         viewItem,
@@ -2681,7 +2870,33 @@ export class OPFView implements Vgen.CustomRendererFactory {
         target.nextLayoutPosition,
       );
     }
-    const first = pages[0];
+    return pages[0] ?? null;
+  }
+
+  /**
+   * The text of a target split across pages is completed when its last
+   * fragment is laid out. Update the references laid out with the text of
+   * its first fragment, and lay out their pages again (Issue #2311).
+   */
+  private async resolveChangedTargetTexts(
+    targetIds: Set<string>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const changedTargetIds = new Set<string>();
+    this.counterStore.updateTargetTextNodesInPages(
+      this.getAllRenderedPages(),
+      changedTargetIds,
+      targetIds,
+    );
+    this.counterStore.unresolveReferencesForTargets(changedTargetIds);
+    await this.resolveChangedRetainedTargetReferences(changedTargetIds, signal);
+  }
+
+  private async resolveChangedRetainedTargetReferences(
+    targetIds: Set<string>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const first = this.deferReferencesToTargets(targetIds);
     if (first) {
       await this.resolveDeferredReferencesAfterCounterScope(
         first.viewItem,
@@ -2745,6 +2960,9 @@ export class OPFView implements Vgen.CustomRendererFactory {
         const firstSpine = this.deferredFollowingSpineRelayoutStart;
         if (firstSpine == null) {
           this.clearFollowingSpineRelayoutState();
+          // Write the final number of pages into the pages left by
+          // finishPageAfterLastPage() during the rebuild (Issue #2310).
+          this.counterStore.updateFinishedPages(this.viewport);
           return result;
         }
         passCount++;
@@ -2809,6 +3027,9 @@ export class OPFView implements Vgen.CustomRendererFactory {
       const prevPage =
         pageIndexToRender > 0 ? viewItem.pages[pageIndexToRender - 1] : null;
       const nextExistingPage = viewItem.pages[pageIndexToRender + 1];
+      viewItem.instance.removePageFloatLayoutContextOfPreviousLayout(
+        oldPage?.pageFloatLayoutContext ?? null,
+      );
       const page = this.makePage(viewItem, pos);
       this.resolvePageTypeForRenderSlot(
         viewItem,
@@ -2820,7 +3041,16 @@ export class OPFView implements Vgen.CustomRendererFactory {
         inCounterResolveScopeAtStart,
       );
 
+      // Let the layout constraint of target-counter() targets compare the page
+      // positions across spine items (Issue #2308).
+      this.counterStore.setCurrentSpinePageOffset(
+        this.getSpinePageOffset(viewItem.item.spineIndex),
+      );
       pos = await viewItem.instance.layoutNextPage(page, pos, signal);
+      viewItem.instance.replacePageFloatLayoutContextOfPreviousLayout(
+        oldPage?.pageFloatLayoutContext ?? null,
+        page.pageFloatLayoutContext,
+      );
       if (!pos) {
         // A rerender can make the final page move to an earlier slot. Remove
         // stale following pages and their saved starts before storing the new
@@ -2866,6 +3096,16 @@ export class OPFView implements Vgen.CustomRendererFactory {
       RubyRepeat.hideRepeatedRuby(page.container);
       this.finishPageContainer(viewItem, page, pageIndex);
       this.counterStore.finishPage(page.spineIndex, pageIndex);
+      if (this.counterStore.takeTargetMoved()) {
+        // A target moved to this page, e.g. after it was held on another page:
+        // the references to it change, so let this page be resolved again
+        // even if the active deferred drain has already processed it. A
+        // target moves earlier until it has moved later, once more, and then
+        // only later, or it is no longer reported (see
+        // CounterStore.recordTargetMove), so this ends (Issues #2355, #2361).
+        this.processedDeferredReferencePages?.get(viewItem)?.delete(pageIndex);
+      }
+      const changedTargetTextIds = this.counterStore.takeChangedTargetTextIds();
       if (Plugin.getHooksForName(Plugin.HOOKS.PAGINATION_PROGRESS).length) {
         await this.collectTotalOffsets();
       }
@@ -2880,14 +3120,29 @@ export class OPFView implements Vgen.CustomRendererFactory {
         page,
         signal,
       );
-      const resolvedPage = await this.resolveUnresolvedReferencesForPage(
+      let resolvedPage = await this.resolveUnresolvedReferencesForPage(
         viewItem,
         page,
         pageIndex,
         pos,
         signal,
       );
-      if (!pos && !inCounterResolveScopeAtStart) {
+      if (changedTargetTextIds.size > 0) {
+        const pageIndexBefore = viewItem.pages.indexOf(resolvedPage);
+        await this.resolveChangedTargetTexts(changedTargetTextIds, signal);
+        // Laying out the pages with the references again can replace
+        // this page too.
+        resolvedPage =
+          viewItem.pages[pageIndexBefore] ??
+          viewItem.pages[Math.min(pageIndex, viewItem.pages.length - 1)];
+      }
+      // Reference resolution may have replaced this page or moved its
+      // contents to an earlier slot. Return the surviving page's actual
+      // position and continuation instead of the stale render slot.
+      const resolvedPageIndex = viewItem.pages.indexOf(resolvedPage);
+      const resolvedNextPosition =
+        viewItem.layoutPositions[resolvedPageIndex + 1] || null;
+      if (!resolvedNextPosition && !inCounterResolveScopeAtStart) {
         // A final page can be produced by a nested relayout while
         // resolving a target reference. Mark the spine complete only
         // after that asynchronous work settles, otherwise navigation
@@ -2895,8 +3150,8 @@ export class OPFView implements Vgen.CustomRendererFactory {
         this.markSpineItemCompleteIfReady(viewItem);
       }
       return {
-        pageAndPosition: makePageAndPosition(resolvedPage, pageIndex),
-        nextLayoutPosition: pos,
+        pageAndPosition: makePageAndPosition(resolvedPage, resolvedPageIndex),
+        nextLayoutPosition: resolvedNextPosition,
       };
     } finally {
       viewItem.instance.restorePageNumberContextDepth(pageNumberContextDepth);
@@ -3204,15 +3459,20 @@ export class OPFView implements Vgen.CustomRendererFactory {
           ? this.rerenderDeferredFollowingSpines(finalPosition, context)
           : initialResult;
       });
-      // Wait until all images are loaded (Issue #1321)
-      while (
-        this.spineItems.some((viewItem) =>
-          viewItem?.pages.some((page) =>
-            page?.fetchers.some((fetcher) => !fetcher.arrived),
-          ),
-        )
-      ) {
-        await sleep(100, context.signal);
+      // Wait until all images are loaded (Issue #1321). The images that have
+      // not loaded are waited for, rather than checked at intervals, which
+      // delayed the completion by up to the interval, and the pages are
+      // checked again for images added meanwhile.
+      for (;;) {
+        const pending = this.spineItems
+          .flatMap((viewItem) => viewItem?.pages ?? [])
+          .flatMap((page) => page?.fetchers ?? [])
+          .filter((fetcher) => !fetcher.arrived);
+        if (!pending.length) {
+          break;
+        }
+        context.signal?.throwIfAborted();
+        await waitForFetchers(pending);
       }
       this.pageSheetSizeTruncator(this.getRenderedPageSizeCount());
       return result;
@@ -3329,11 +3589,25 @@ export class OPFView implements Vgen.CustomRendererFactory {
     } else {
       pageIndex++;
     }
-    return this.findPage(
+    const result = await this.findPage(
       { spineIndex, pageIndex, offsetInItem: -1 },
       sync,
       context,
     );
+    if (
+      result &&
+      result.position.spineIndex === position.spineIndex &&
+      result.position.pageIndex === position.pageIndex &&
+      position.spineIndex < this.opf.spine.length - 1 &&
+      this.spineItems[position.spineIndex]?.complete
+    ) {
+      // The spine item was not complete (e.g. its pages are laid out
+      // again for references) and it ended at the current page: go on
+      // to the next spine item instead of showing the page again. In
+      // the last spine item, the page is shown again as the last page.
+      return this.nextPage(result.position, sync, context);
+    }
+    return result;
   }
 
   /**
@@ -3624,6 +3898,9 @@ export class OPFView implements Vgen.CustomRendererFactory {
     pageCont.appendChild(bleedBox);
     const page = new Vtree.Page(pageCont, bleedBox);
     page.spineIndex = viewItem.item.spineIndex;
+    // Set the spine index before layout so that the elements of the page being
+    // laid out can be found by their offsets (Issue #2232).
+    pageCont.setAttribute(Base.SPINE_INDEX_ATTR, String(page.spineIndex));
     page.position = pos;
     page.offset = viewItem.instance.getPosition(pos);
     if (
@@ -3665,7 +3942,7 @@ export class OPFView implements Vgen.CustomRendererFactory {
     let data = srcElem.getAttribute("data");
     let result: Element | null = null;
     if (data) {
-      data = Base.resolveURL(data, xmldoc.url);
+      data = xmldoc.resolveURL(data);
       let mediaType = srcElem.getAttribute("media-type");
       if (!mediaType) {
         const path = this.opf.getPathFromURL(data);
@@ -3764,7 +4041,7 @@ export class OPFView implements Vgen.CustomRendererFactory {
         if (attr.name !== "src") {
           continue;
         }
-        const newUrl = Base.resolveURL(attr.nodeValue, xmldoc.url);
+        const newUrl = xmldoc.resolveURL(attr.nodeValue);
         if (attr.namespaceURI) {
           (node as Element).setAttributeNS(
             attr.namespaceURI,
@@ -3864,6 +4141,18 @@ export class OPFView implements Vgen.CustomRendererFactory {
     }
     const isVersoFirstPage = this.spineItems[0]?.instance.isVersoFirstPage;
     const previousViewItem = this.spineItems[spineIndex - 1];
+    // Continue the page-based counters (e.g. a counter incremented in @page)
+    // from the previous spine's last page. The global currentPageCounters
+    // may reflect a later spine that has been destroyed and is being
+    // recreated (Issue #2307).
+    const prevLastPage = previousViewItem?.complete
+      ? previousViewItem.pages.at(-1)
+      : null;
+    const prevLastPageEndCounters =
+      prevLastPage && this.counterStore.getFinishedPageCounters(prevLastPage);
+    if (prevLastPageEndCounters) {
+      this.counterStore.currentPageCounters = prevLastPageEndCounters;
+    }
     let pageNumberOffset: number;
     let pageCounterOffset: number;
     if (item.startPage !== null) {
@@ -3888,25 +4177,23 @@ export class OPFView implements Vgen.CustomRendererFactory {
           ? previousViewItem.instance.pageNumberOffset +
             previousViewItem.pages.length
           : 0;
-        // Derive the page counter offset from the previous spine's last
-        // rendered page counter start rather than the global
-        // currentPageCounters, which may reflect stale state from a later
-        // spine that has been destroyed and is being recreated (e.g. after
-        // target-text reflow expanded an earlier spine).
-        // Note: pageCounterStarts is captured BEFORE updatePageCounters()
-        // applies counter-increment, so +1 is added for the standard page
-        // auto-increment. Using pageCounterStarts instead of
-        // pageCountersById because the latter can be overwritten during
-        // resolve-scope cascade re-renders (finishPage), making it
-        // unreliable for offset derivation.
+        // Derive the page counter offset from the previous spine's last page rather than the global currentPageCounters,
+        // which may reflect stale state from a later spine that has been destroyed and is being recreated (e.g. after target-text reflow expanded an earlier spine).
+        // Prefer the finished counters of that page, which include its @page `counter-reset`, `counter-set`, and `counter-increment`.
+        //
+        // pageCounterStarts is captured BEFORE updatePageCounters() applies them, so it is only a fallback with +1 for the standard page auto-increment.
+        // Using pageCounterStarts instead of pageCountersById because the latter can be overwritten during resolve-scope cascade re-renders (finishPage),
+        // making it unreliable for offset derivation.
+        const prevLastPageEndPageCounters =
+          prevLastPageEndCounters && prevLastPageEndCounters["page"];
         const prevLastPageCounterStarts =
           previousViewItem &&
           previousViewItem.pageCounterStarts[previousViewItem.pages.length - 1];
         const prevLastPageCounters =
           prevLastPageCounterStarts && prevLastPageCounterStarts["page"];
-        if (prevLastPageCounters && prevLastPageCounters.length) {
-          // pageCounterStarts stores the counter BEFORE auto-increment,
-          // so add 1 for the page's own increment.
+        if (prevLastPageEndPageCounters?.length) {
+          pageCounterOffset = prevLastPageEndPageCounters.at(-1);
+        } else if (prevLastPageCounters && prevLastPageCounters.length) {
           pageCounterOffset = prevLastPageCounters.at(-1) + 1;
         } else {
           const counters = this.counterStore.currentPageCounters["page"];
@@ -3998,12 +4285,61 @@ export class OPFView implements Vgen.CustomRendererFactory {
     return this.spineItems.some((item) => item && item.pages.length > 0);
   }
 
+  /**
+   * Returns true if the TOC is generated from the CSS bookmarks. The
+   * navigation document specified in the EPUB package document or in the
+   * publication manifest takes precedence over the CSS bookmarks.
+   * https://drafts.csswg.org/css-content-3/#bookmark-generation
+   */
+  useBookmarksForTOC(): boolean {
+    return !this.opf.tocSpecified && this.counterStore.hasBookmarks();
+  }
+
+  /**
+   * Returns true if a TOC is available.
+   */
+  hasTOC(): boolean {
+    return !!this.opf.toc || this.useBookmarksForTOC();
+  }
+
+  /**
+   * Create the navigation document from the CSS bookmarks collected so far,
+   * in the reading order.
+   */
+  private createBookmarksTocDocument(): Document {
+    const bookmarksByDocURL = this.counterStore.bookmarksByDocURL;
+    const docs: { url: string; bookmarks: Counters.Bookmark[] }[] = [];
+    for (const item of this.opf.spine) {
+      const url = Base.stripFragment(item.src);
+      const loadedURL = this.opf.store.get(url)?.url;
+      const bookmarks =
+        bookmarksByDocURL[url] ??
+        (loadedURL ? bookmarksByDocURL[Base.stripFragment(loadedURL)] : null);
+      if (bookmarks?.length) {
+        docs.push({ url, bookmarks });
+      }
+    }
+    return Toc.createBookmarksTocDocument(docs, this.opf.lang);
+  }
+
   async showTOC(autohide: boolean): Promise<Vtree.Page | null> {
     const opf = this.opf;
-    const toc = opf.toc;
+    const useBookmarks = this.useBookmarksForTOC();
+    const tocURL = useBookmarks ? Toc.bookmarksTocURL : opf.toc?.src;
     this.tocAutohide = autohide;
-    if (!toc) {
+    if (!tocURL) {
       return null;
+    }
+    if (
+      this.tocView &&
+      (this.tocView.url !== tocURL ||
+        (useBookmarks &&
+          this.bookmarksTocVersion !== this.counterStore.bookmarksVersion))
+    ) {
+      // The TOC source has changed, e.g., bookmarks were added by the layout
+      // of more pages since the TOC box was created. Recreate the TOC box.
+      this.tocView.page?.container.remove();
+      this.tocView = undefined;
     }
     this.tocVisible = true;
     if (this.tocView && this.tocView.page) {
@@ -4011,10 +4347,22 @@ export class OPFView implements Vgen.CustomRendererFactory {
       this.tocView.page.container.setAttribute("aria-hidden", "false");
       return this.tocView.page;
     }
+    if (useBookmarks && !this.tocView) {
+      this.bookmarksTocVersion = this.counterStore.bookmarksVersion;
+      await opf.store.addDocument(
+        Base.toTocBoxURL(tocURL),
+        this.createBookmarksTocDocument(),
+      );
+    }
+    return this.showTOCBox(tocURL);
+  }
+
+  private async showTOCBox(tocURL: string): Promise<Vtree.Page> {
+    const opf = this.opf;
     if (!this.tocView) {
       this.tocView = new Toc.TOCView(
         opf.store,
-        toc.src,
+        tocURL,
         opf.lang,
         this.clientLayout,
         this.fontMapper,

@@ -15,12 +15,14 @@
  * along with Vivliostyle.js. If not, see <http://www.gnu.org/licenses/>.
  */
 
+import * as Base from "../../../src/vivliostyle/base";
 import * as Css from "../../../src/vivliostyle/css";
 import * as CssCascade from "../../../src/vivliostyle/css-cascade";
 import * as CssParser from "../../../src/vivliostyle/css-parser";
 import * as CssTokenizer from "../../../src/vivliostyle/css-tokenizer";
 import * as CssValidator from "../../../src/vivliostyle/css-validator";
 import * as Diff from "../../../src/vivliostyle/diff";
+import * as Display from "../../../src/vivliostyle/display";
 import * as Exprs from "../../../src/vivliostyle/exprs";
 import { FontMetrics } from "../../../src/vivliostyle/font-metrics";
 import * as Plugin from "../../../src/vivliostyle/plugin";
@@ -81,6 +83,380 @@ describe("vgen", function () {
     });
   });
 
+  describe("orthogonal inline sizing", function () {
+    function compute(
+      mode,
+      parentSize,
+      display,
+      size,
+      parentDisplay = "",
+      ratio = "",
+      ancestorSize = "",
+      options = {},
+    ) {
+      const scope = new Exprs.LexicalScope(null);
+      scope.defineName("left-page", new Exprs.Const(scope, false));
+      const context = new Exprs.Context(scope, 800, 600, 16);
+      context.style = { pageScope: scope };
+      context.pageAreaWidth = 700;
+      context.pageAreaHeight = 500;
+      const vertical = mode !== "horizontal-tb";
+      const dimension = vertical ? "height" : "width";
+      const parent = document.createElement("div");
+      parent.style[dimension] = parentSize;
+      parent.style.aspectRatio = ratio;
+      parent.style.display = parentDisplay;
+      parent.style.overflow = parentDisplay === "block" ? "hidden" : "";
+      if (ratio && ratio !== "auto") {
+        parent.style[vertical ? "width" : "height"] = "100px";
+      }
+      const ancestor = document.createElement("div");
+      ancestor.style[dimension] = ancestorSize;
+      ancestor.appendChild(parent);
+      Object.assign(ancestor.style, options.ancestorStyle);
+      const source = document.createElement(
+        display === "inline" ? "progress" : "div",
+      );
+      const factory = Object.create(Vgen.ViewFactory.prototype);
+      Object.assign(factory, {
+        context,
+        nodeContext: {
+          parent: { viewNode: parent },
+          isInsideBFC: () => !!parentDisplay,
+        },
+        sourceNode: source,
+        xmldoc: { root: document.createElement("html") },
+        regionIds: [],
+      });
+      const style = {
+        "writing-mode": new CssCascade.CascadeValue(Css.getName(mode), 1),
+        display: new CssCascade.CascadeValue(Css.getName(display), 1),
+      };
+      if (size) {
+        style[dimension] = new CssCascade.CascadeValue(size, 1);
+      }
+      for (const name of ["float", "position"]) {
+        if (options[name])
+          style[name] = new CssCascade.CascadeValue(
+            Css.getName(options[name]),
+            1,
+          );
+      }
+      options.configure?.({ parent, ancestor, factory });
+      const result = {};
+      try {
+        factory.computeStyle(
+          vertical ? "horizontal-tb" : "vertical-lr",
+          false,
+          style,
+          result,
+        );
+        return result[dimension];
+      } finally {
+        ancestor.remove();
+      }
+    }
+
+    it("bounds repeated percentage/ratio resolution in deeply nested wrappers", function () {
+      let reads = 0;
+      const result = compute(
+        "vertical-lr",
+        "100%",
+        "block",
+        undefined,
+        "",
+        "1 / 1",
+        "",
+        {
+          configure({ parent, ancestor }) {
+            let child = parent;
+            for (let i = 0; i < 20; i++) {
+              child.style.cssText = "width:100%;height:100%;aspect-ratio:1/1";
+              const style = child.style;
+              Object.defineProperty(child, "style", {
+                get() {
+                  if (++reads > 500)
+                    throw new Error("Repeated sizing states exceeded bound");
+                  return style;
+                },
+              });
+              const wrapper = document.createElement("div");
+              ancestor.appendChild(wrapper);
+              wrapper.appendChild(child);
+              child = wrapper;
+            }
+          },
+        },
+      );
+      expect(result).toBe(Css.ident.max_content);
+      expect(reads).toBeLessThan(500);
+    });
+    it("does not read ancestor styles without a writing-axis change", function () {
+      expect(
+        compute("horizontal-tb", "", "block", undefined, "", "", "", {
+          configure({ parent, factory }) {
+            const original = factory.computeStyle;
+            factory.computeStyle = function (_mode, ...args) {
+              return original.call(this, "horizontal-tb", ...args);
+            };
+            Object.defineProperty(parent, "style", {
+              get() {
+                throw new Error("Unnecessary ancestor traversal");
+              },
+            });
+          },
+        }),
+      ).toBeUndefined();
+    });
+    for (const display of [Css.ident.inline_grid, Css.ident.inline_flex]) {
+      it(`establishes a browser formatting context for ${display}`, function () {
+        expect(Display.establishesBFC(display)).toBeTrue();
+      });
+    }
+    for (const mode of [
+      "vertical-rl",
+      "vertical-lr",
+      "sideways-rl",
+      "sideways-lr",
+      "horizontal-tb",
+    ]) {
+      it(`preserves percentages against a definite containing block in ${mode}`, function () {
+        const percent = new Css.Numeric(100, "%");
+        expect(compute(mode, "100px", "block", percent)).toEqual(percent);
+      });
+      it(`preserves auto sizing and available margin space in ${mode}`, function () {
+        expect(compute(mode, "200px", "block")).toBeUndefined();
+        expect(compute(mode, "200px", "block", Css.ident.auto)).toBe(
+          Css.ident.auto,
+        );
+      });
+      it(`keeps intrinsic inline control sizing in ${mode}`, function () {
+        expect(compute(mode, "", "inline")).toBeUndefined();
+      });
+      it(`lets browser formatting contexts resolve orthogonal sizes in ${mode}`, function () {
+        expect(compute(mode, "", "block", undefined, "flex")).toBeUndefined();
+        const percent = new Css.Numeric(100, "%");
+        expect(compute(mode, "", "block", percent, "flex")).toEqual(percent);
+      });
+      it(`preserves percentage resolution with a parent aspect ratio in ${mode}`, function () {
+        const percent = new Css.Numeric(100, "%");
+        expect(compute(mode, "", "block", percent, "", "1 / 1")).toEqual(
+          percent,
+        );
+      });
+      it(`retains fallback inside indefinite ordinary BFCs in ${mode}`, function () {
+        for (const display of ["flow-root", "block"]) {
+          const expected = new Css.Numeric(
+            mode === "horizontal-tb" ? 700 : 500,
+            "px",
+          );
+          expect(
+            compute(mode, "", "block", new Css.Numeric(100, "%"), display),
+          ).toEqual(expected);
+        }
+      });
+      it(`treats an auto aspect ratio as omitted in ${mode}`, function () {
+        expect(compute(mode, "", "block", undefined, "", "auto")).toBe(
+          Css.ident.max_content,
+        );
+      });
+      it(`resolves parent percentage bases before suppressing fallback in ${mode}`, function () {
+        const percent = new Css.Numeric(100, "%");
+        for (const parentSize of ["100%", "calc(100% - 10px)"]) {
+          expect(compute(mode, parentSize, "block", percent)).toEqual(
+            new Css.Numeric(mode === "horizontal-tb" ? 700 : 500, "px"),
+          );
+          expect(
+            compute(mode, parentSize, "block", percent, "", "", "200px"),
+          ).toEqual(percent);
+        }
+      });
+      it(`skips boxless and inline parents when finding the containing block in ${mode}`, function () {
+        const percent = new Css.Numeric(100, "%");
+        const fallback = new Css.Numeric(
+          mode === "horizontal-tb" ? 700 : 500,
+          "px",
+        );
+        for (const display of ["contents", "inline"]) {
+          expect(compute(mode, "100px", "block", percent, display)).toEqual(
+            fallback,
+          );
+          expect(
+            compute(mode, "", "block", percent, display, "", "200px"),
+          ).toEqual(percent);
+          expect(
+            compute(mode, "100%", "block", percent, "", "", "200px", {
+              ancestorStyle: { display },
+            }),
+          ).toEqual(fallback);
+        }
+      });
+      it(`uses the ratio after an unresolved percentage becomes auto in ${mode}`, function () {
+        const percent = new Css.Numeric(100, "%");
+        for (const parentSize of ["100%", "calc(100% - 10px)"]) {
+          expect(
+            compute(mode, parentSize, "block", percent, "", "1 / 1"),
+          ).toEqual(percent);
+        }
+      });
+      it(`uses normalized display for blockified inline fallback in ${mode}`, function () {
+        for (const options of [{ float: "left" }, { position: "absolute" }]) {
+          expect(
+            compute(mode, "", "inline", undefined, "", "", "", options),
+          ).toBe(Css.ident.max_content);
+        }
+      });
+      it(`retains fallback for degenerate preferred ratios in ${mode}`, function () {
+        for (const ratio of ["0 / 1", "1 / 0", "0 / 0", "auto 0 / 1"]) {
+          expect(compute(mode, "", "block", undefined, "", ratio)).toBe(
+            Css.ident.max_content,
+          );
+        }
+      });
+      it(`ignores host flex/grid styles beyond viewRoot in ${mode}`, function () {
+        for (const display of ["flex", "grid"]) {
+          expect(
+            compute(mode, "", "block", undefined, "", "", "", {
+              configure({ ancestor, factory }) {
+                factory.viewRoot = ancestor;
+                const host = document.createElement("div");
+                host.style.display = display;
+                host.appendChild(ancestor);
+              },
+            }),
+          ).toBe(Css.ident.max_content);
+        }
+      });
+      it(`recognizes writing-mode-induced inline-block parents in ${mode}`, function () {
+        const percent = new Css.Numeric(100, "%");
+        for (const display of ["inline", "inline-block"]) {
+          expect(
+            compute(mode, "100px", "block", percent, display, "", "", {
+              configure({ parent, ancestor }) {
+                const vertical = mode !== "horizontal-tb";
+                ancestor.style.writingMode = mode;
+                parent.style.writingMode = vertical
+                  ? "horizontal-tb"
+                  : "vertical-lr";
+                document.body.append(ancestor);
+                expect(getComputedStyle(parent).display).toBe("inline-block");
+              },
+            }),
+          ).toEqual(percent);
+        }
+      });
+      it(`retains fallback for indefinite wrappers inside flex/grid items in ${mode}`, function () {
+        const fallback = new Css.Numeric(
+          mode === "horizontal-tb" ? 700 : 500,
+          "px",
+        );
+        for (const display of ["flex", "grid"]) {
+          for (const wrapper of ["flow-root", "block"]) {
+            expect(
+              compute(
+                mode,
+                "",
+                "block",
+                new Css.Numeric(100, "%"),
+                wrapper,
+                "",
+                "200px",
+                {
+                  configure({ ancestor }) {
+                    const layout = document.createElement("div");
+                    layout.style.display = display;
+                    layout.append(ancestor);
+                  },
+                },
+              ),
+            ).toEqual(fallback);
+          }
+          expect(
+            compute(mode, "", "block", undefined, "", "", "", {
+              ancestorStyle: { display },
+            }),
+          ).toBeUndefined();
+        }
+      });
+      it(`retains the page-area fallback for indefinite blocks in ${mode}`, function () {
+        expect(compute(mode, "", "block")).toBe(Css.ident.max_content);
+        expect(compute(mode, "", "block", new Css.Numeric(100, "%"))).toEqual(
+          new Css.Numeric(mode === "horizontal-tb" ? 700 : 500, "px"),
+        );
+      });
+    }
+  });
+
+  it("computes the display of an inline box with a writing mode different from its parent's to inline-block", function () {
+    const scope = new Exprs.LexicalScope(null);
+    scope.defineName("left-page", new Exprs.Const(scope, false));
+    const context = new Exprs.Context(scope, 800, 600, 16);
+    context.style = { pageScope: scope };
+    const factory = Object.create(Vgen.ViewFactory.prototype);
+    Object.assign(factory, {
+      context,
+      nodeContext: { parent: { viewNode: document.createElement("p") } },
+      sourceNode: document.createElement("span"),
+      xmldoc: { root: document.createElement("html") },
+      regionIds: [],
+    });
+    const computeDisplay = (parentMode, mode, display, float = "none") => {
+      const result = {};
+      factory.computeStyle(
+        parentMode,
+        false,
+        {
+          "writing-mode": new CssCascade.CascadeValue(Css.getName(mode), 1),
+          display: new CssCascade.CascadeValue(
+            display.includes(" ")
+              ? new Css.SpaceList(
+                  display.split(" ").map((name) => Css.getName(name)),
+                )
+              : Css.getName(display),
+            1,
+          ),
+          float: new CssCascade.CascadeValue(Css.getName(float), 1),
+        },
+        result,
+      );
+      return result.display.toString();
+    };
+    expect(computeDisplay("vertical-rl", "horizontal-tb", "inline")).toBe(
+      "inline-block",
+    );
+    expect(computeDisplay("horizontal-tb", "vertical-rl", "inline")).toBe(
+      "inline-block",
+    );
+    expect(computeDisplay("vertical-rl", "vertical-lr", "inline")).toBe(
+      "inline-block",
+    );
+    expect(computeDisplay("vertical-rl", "vertical-rl", "inline")).toBe(
+      "inline",
+    );
+    // including the values equivalent to inline, which are kept as specified
+    for (const display of [
+      "inline flow",
+      "flow inline",
+      "initial",
+      "unset",
+      "INLINE",
+    ]) {
+      expect(computeDisplay("vertical-rl", "horizontal-tb", display)).toBe(
+        "inline-block",
+      );
+    }
+    // Other display types and out-of-flow boxes are not inline-blockified
+    expect(computeDisplay("vertical-rl", "horizontal-tb", "block")).toBe(
+      "block",
+    );
+    expect(computeDisplay("vertical-rl", "horizontal-tb", "inline-flex")).toBe(
+      "inline-flex",
+    );
+    expect(
+      computeDisplay("vertical-rl", "horizontal-tb", "inline", "left"),
+    ).toBe("block");
+  });
+
   it("preserves em and lh for a browser-resolved font shorthand", function () {
     const scope = new Exprs.LexicalScope(null);
     const context = new Exprs.Context(scope, 800, 600, 16, 20);
@@ -138,6 +514,39 @@ describe("vgen", function () {
     }
   });
 
+  it("takes the root font size and line height for a footnote area laid out before the root element on the page (Issue #2349)", function () {
+    // The page box is in the page container, nested in the layout box, and
+    // holds the bleed box (see OPFView), here without any inherited style.
+    const pageBox = document.createElement("div");
+    const bleedBox = pageBox.appendChild(document.createElement("div"));
+    const pageArea = bleedBox.appendChild(document.createElement("div"));
+    document.body.append(pageBox);
+    const factory = Object.create(Vgen.ViewFactory.prototype);
+    Object.assign(factory, {
+      context: { rootFontSize: 12, rootLineHeight: 16.8, initialFontSize: 16 },
+      viewport: { window, layoutUnitAdj: 0, layoutUnitPerPixel: 64 },
+      page: { pageAreaElement: pageArea },
+    });
+    try {
+      // The root element is not laid out on the page yet: the page box has
+      // the browser defaults.
+      expect(factory.getFootnoteAreaInheritedMetrics()).toEqual({
+        fontSize: 12,
+        lineHeight: 16.8,
+      });
+      // The root element is laid out on the page: its inherited properties
+      // are set on the page box.
+      pageBox.style.fontSize = "10px";
+      pageBox.style.lineHeight = "15px";
+      expect(factory.getFootnoteAreaInheritedMetrics()).toEqual({
+        fontSize: 10,
+        lineHeight: 15,
+      });
+    } finally {
+      pageBox.remove();
+    }
+  });
+
   it("resolves dependent em using a font size measured in the parent font", function () {
     const parent = document.createElement("div");
     parent.style.cssText = 'font:32px "Courier New"';
@@ -164,6 +573,566 @@ describe("vgen", function () {
         factory.getEmUnitSize("margin-left", new Css.Numeric(2, "cap")),
         parseFloat(getComputedStyle(child).fontSize),
       );
+    } finally {
+      parent.remove();
+    }
+  });
+
+  it("compensates font-relative lengths for the font-size adjustment (Issue #1590)", function () {
+    // A large adjustment makes an uncompensated length differ by far more
+    // than the tolerance.
+    const layoutUnitAdj = 0.25;
+    const parent = document.createElement("div");
+    parent.style.cssText = `font:16px monospace;--viv-layoutUnitAdj:${layoutUnitAdj}px`;
+    const child = parent.appendChild(document.createElement("div"));
+    const calcChild = parent.appendChild(document.createElement("div"));
+    const reference = parent.appendChild(document.createElement("div"));
+    reference.style.cssText =
+      "width:20ch;line-height:2ch;margin-left:calc(10em + 10ch)";
+    document.body.append(parent);
+    const context = new Exprs.Context(
+      new Exprs.LexicalScope(null),
+      800,
+      600,
+      16,
+      20,
+    );
+    context.fontMetrics = new FontMetrics(document);
+    const factory = Object.create(Vgen.ViewFactory.prototype);
+    Object.assign(factory, {
+      context,
+      viewport: { window, layoutUnitAdj, layoutUnitPerPixel: 64 },
+      xmldoc: { url: document.URL },
+      sourceNode: child,
+      nodeContext: { parent: { viewNode: parent } },
+      getParentComputedMetrics: () => ({ fontSize: 16, lineHeight: 20 }),
+    });
+    try {
+      factory.applyComputedStyles(child, {
+        "font-size": new Css.Numeric(16, "px"),
+        "line-height": new Css.Numeric(2, "ch"),
+        width: new Css.Numeric(20, "ch"),
+      });
+      factory.applyComputedStyles(calcChild, {
+        "font-size": new Css.Numeric(16, "px"),
+        "margin-left": CssParser.parseValue(
+          context.scope,
+          new CssTokenizer.Tokenizer("calc(10em + 10ch)", null),
+          "",
+        ),
+      });
+      const referenceStyle = getComputedStyle(reference);
+      expect(parseFloat(getComputedStyle(child).fontSize)).toBe(
+        16 - layoutUnitAdj,
+      );
+      expectFontMetricLength(
+        parseFloat(getComputedStyle(child).width),
+        parseFloat(referenceStyle.width),
+      );
+      // The line height is still adjusted once, like a px line height.
+      expectFontMetricLength(
+        parseFloat(getComputedStyle(child).lineHeight),
+        parseFloat(referenceStyle.lineHeight) - layoutUnitAdj,
+      );
+      expectFontMetricLength(
+        parseFloat(getComputedStyle(calcChild).marginLeft),
+        parseFloat(referenceStyle.marginLeft),
+      );
+    } finally {
+      parent.remove();
+    }
+  });
+
+  it("compensates font metrics by their ratio measured in Firefox (Issue #1590)", function () {
+    if (Base.browserType !== "firefox") {
+      pending("Only Firefox scales the units by measured font metrics.");
+    }
+    // Firefox rounds font metrics to 1/60 px at each font size, e.g. a 0.5em
+    // ch of 7.875px at 15.75px to 7.8833px, so the compensation must follow
+    // the measured metrics, not the font sizes. The metrics are stubbed to
+    // make the test independent of the fonts installed.
+    const layoutUnitAdj = 0.25;
+    const fontSize = 16 - layoutUnitAdj;
+    const parent = document.createElement("div");
+    parent.style.cssText = `font:16px monospace;--viv-layoutUnitAdj:${layoutUnitAdj}px`;
+    const child = parent.appendChild(document.createElement("div"));
+    const reference = parent.appendChild(document.createElement("div"));
+    reference.style.fontSize = `${fontSize}px`;
+    document.body.append(parent);
+    const context = new Exprs.Context(
+      new Exprs.LexicalScope(null),
+      800,
+      600,
+      16,
+      20,
+    );
+    const factory = Object.create(Vgen.ViewFactory.prototype);
+    Object.assign(factory, {
+      context,
+      viewport: { window, layoutUnitAdj, layoutUnitPerPixel: 60 },
+      xmldoc: { url: document.URL },
+      sourceNode: child,
+      nodeContext: { parent: { viewNode: parent } },
+      getParentComputedMetrics: () => ({ fontSize: 16, lineHeight: 20 }),
+    });
+    const compensate = (metric, value) => {
+      context.measureFontUnit = (unit, size) =>
+        unit === "ch" ? metric(size) : null;
+      factory.applyComputedStyles(child, {
+        "font-size": new Css.Numeric(16, "px"),
+        "margin-left": CssParser.parseValue(
+          context.scope,
+          new CssTokenizer.Tokenizer(value, null),
+          "",
+        ),
+      });
+      return parseFloat(getComputedStyle(child).marginLeft);
+    };
+    const resolve = (value) => {
+      reference.style.marginLeft = value;
+      return parseFloat(getComputedStyle(reference).marginLeft);
+    };
+    try {
+      // The same ch at both font sizes leaves ch as it is, while em is scaled.
+      expectFontMetricLength(
+        compensate(() => 8, "calc(10em + 10ch)"),
+        resolve("calc(160px + 10ch)"),
+      );
+      // Otherwise ch is scaled by the metric at the unadjusted font size over
+      // that at the adjusted one.
+      expectFontMetricLength(
+        compensate((size) => (size === 16 ? 8 : 7.75), "20ch"),
+        resolve(`calc(20ch * ${8 / 7.75})`),
+      );
+      // Without the metrics, the units are scaled like em.
+      for (const metric of [null, 0]) {
+        expectFontMetricLength(
+          compensate(() => metric, "20ch"),
+          resolve(`calc(20ch * ${16 / fontSize})`),
+        );
+      }
+    } finally {
+      parent.remove();
+    }
+  });
+
+  it("leaves letter-spacing and word-spacing in proportion to the adjusted font (Issue #1590)", function () {
+    // They are added to the advances of the text, e.g. `letter-spacing: 1ch`
+    // in WPT css/css-text/tab-size/tab-size-spacing-002.html is compared with
+    // the advance of a space in a monospace font.
+    const layoutUnitAdj = 0.25;
+    const parent = document.createElement("div");
+    parent.style.cssText = `font:16px monospace;--viv-layoutUnitAdj:${layoutUnitAdj}px`;
+    const child = parent.appendChild(document.createElement("div"));
+    const reference = parent.appendChild(document.createElement("div"));
+    reference.style.cssText = `font-size:${16 - layoutUnitAdj}px;letter-spacing:1ch;word-spacing:calc(1em + 1ch)`;
+    document.body.append(parent);
+    const context = new Exprs.Context(
+      new Exprs.LexicalScope(null),
+      800,
+      600,
+      16,
+      20,
+    );
+    context.fontMetrics = new FontMetrics(document);
+    const factory = Object.create(Vgen.ViewFactory.prototype);
+    Object.assign(factory, {
+      context,
+      viewport: { window, layoutUnitAdj, layoutUnitPerPixel: 64 },
+      xmldoc: { url: document.URL },
+      sourceNode: child,
+      nodeContext: { parent: { viewNode: parent } },
+      getParentComputedMetrics: () => ({ fontSize: 16, lineHeight: 20 }),
+    });
+    try {
+      factory.applyComputedStyles(child, {
+        "font-size": new Css.Numeric(16, "px"),
+        "letter-spacing": new Css.Numeric(1, "ch"),
+        "word-spacing": CssParser.parseValue(
+          context.scope,
+          new CssTokenizer.Tokenizer("calc(1em + 1ch)", null),
+          "",
+        ),
+      });
+      const childStyle = getComputedStyle(child);
+      const referenceStyle = getComputedStyle(reference);
+      expect(childStyle.letterSpacing).toBe(referenceStyle.letterSpacing);
+      expect(childStyle.wordSpacing).toBe(referenceStyle.wordSpacing);
+    } finally {
+      parent.remove();
+    }
+  });
+
+  it("keeps negative font-relative lengths that a property rejects invalid (Issue #1590)", function () {
+    // The browser rejects a negative max-height, e.g. `max-height: -1ex` in
+    // WPT css/CSS2/normal-flow/max-height-078.xht, while it accepts calc() of
+    // the length and clamps it to zero.
+    const layoutUnitAdj = 0.25;
+    const parent = document.createElement("div");
+    parent.style.cssText = `font:16px monospace;--viv-layoutUnitAdj:${layoutUnitAdj}px`;
+    const child = parent.appendChild(document.createElement("div"));
+    const reference = parent.appendChild(document.createElement("div"));
+    reference.style.marginLeft = "-10em";
+    reference.style.setProperty(
+      "-webkit-text-stroke-width",
+      "calc(-1em + 20px)",
+    );
+    document.body.append(parent);
+    const context = new Exprs.Context(
+      new Exprs.LexicalScope(null),
+      800,
+      600,
+      16,
+      20,
+    );
+    context.fontMetrics = new FontMetrics(document);
+    const factory = Object.create(Vgen.ViewFactory.prototype);
+    Object.assign(factory, {
+      context,
+      viewport: { window, layoutUnitAdj, layoutUnitPerPixel: 64 },
+      xmldoc: { url: document.URL },
+      sourceNode: child,
+      nodeContext: { parent: { viewNode: parent } },
+      getParentComputedMetrics: () => ({ fontSize: 16, lineHeight: 20 }),
+    });
+    try {
+      factory.applyComputedStyles(child, {
+        "font-size": new Css.Numeric(16, "px"),
+        "max-height": new Css.Numeric(-1, "ch"),
+        // A top-level em length is converted to px before the compensation.
+        "margin-left": CssParser.parseValue(
+          context.scope,
+          new CssTokenizer.Tokenizer("calc(-10em)", null),
+          "",
+        ),
+        // The browser knows this property only with the prefix that
+        // Base.setCSSProperty() adds.
+        "text-stroke-width": CssParser.parseValue(
+          context.scope,
+          new CssTokenizer.Tokenizer("calc(-1em + 20px)", null),
+          "",
+        ),
+      });
+      expect(getComputedStyle(child).maxHeight).toBe("none");
+      // A negative length that the property accepts is still compensated.
+      expectFontMetricLength(
+        parseFloat(getComputedStyle(child).marginLeft),
+        parseFloat(getComputedStyle(reference).marginLeft),
+      );
+      expectFontMetricLength(
+        parseFloat(
+          getComputedStyle(child).getPropertyValue("-webkit-text-stroke-width"),
+        ),
+        parseFloat(
+          getComputedStyle(reference).getPropertyValue(
+            "-webkit-text-stroke-width",
+          ),
+        ),
+      );
+    } finally {
+      parent.remove();
+    }
+  });
+
+  it("compensates for the font size that Chromium uses for font metrics (Issue #1590)", function () {
+    if (Base.browserType !== "chromium") {
+      pending("Only Chromium floors the font size used for font metrics.");
+    }
+    // Chromium floors the font size scaled by the device pixel ratio (the
+    // zoom of the layout) for the font metrics, e.g. 16px - 0.0025px to
+    // 15.99px at a ratio of 1 and to 15.995px at 2, and further truncates it
+    // to 15.984375px (a multiple of 1/64 px) on Linux. Compensating only the
+    // adjustment would leave the ch box about 0.05px or more narrower than the
+    // reference. em resolves against the font size itself, which is not
+    // floored, so compensating it like ch would make the subtraction about
+    // 0.08px or more smaller than the reference. The font size without the
+    // adjustment is quantized as well, e.g. 15.333px to 15.33px, the same as
+    // 15.333px - 0.0025px, so a ch length at that size must stay as it is.
+    // ic falls back to em for a font without 水 (e.g. a monospace font), and
+    // then resolves against the font size itself like em.
+    const layoutUnitAdj = 0.0025;
+    const parent = document.createElement("div");
+    parent.style.cssText = `font:16px monospace;--viv-layoutUnitAdj:${layoutUnitAdj}px`;
+    const child = parent.appendChild(document.createElement("div"));
+    const emChild = parent.appendChild(document.createElement("div"));
+    const fractionalChild = parent.appendChild(document.createElement("div"));
+    const icChild = parent.appendChild(document.createElement("div"));
+    const reference = parent.appendChild(document.createElement("div"));
+    reference.style.cssText =
+      "width:40ch;margin-left:calc(960px - 40em);margin-right:calc(960px - 40ic)";
+    const fractionalReference = parent.appendChild(
+      document.createElement("div"),
+    );
+    fractionalReference.style.cssText =
+      "font-size:15.333px;margin-left:calc(960px - 40ch)";
+    document.body.append(parent);
+    const context = new Exprs.Context(
+      new Exprs.LexicalScope(null),
+      800,
+      600,
+      16,
+      20,
+    );
+    context.fontMetrics = new FontMetrics(document);
+    const factory = Object.create(Vgen.ViewFactory.prototype);
+    Object.assign(factory, {
+      context,
+      viewport: {
+        window,
+        layoutUnitAdj,
+        layoutUnitPerPixel: 64 * window.devicePixelRatio,
+      },
+      xmldoc: { url: document.URL },
+      sourceNode: child,
+      nodeContext: { parent: { viewNode: parent } },
+      getParentComputedMetrics: () => ({ fontSize: 16, lineHeight: 20 }),
+    });
+    try {
+      factory.applyComputedStyles(child, {
+        "font-size": new Css.Numeric(16, "px"),
+        width: new Css.Numeric(40, "ch"),
+      });
+      factory.applyComputedStyles(emChild, {
+        "font-size": new Css.Numeric(16, "px"),
+        "margin-left": CssParser.parseValue(
+          context.scope,
+          new CssTokenizer.Tokenizer("calc(960px - 40em)", null),
+          "",
+        ),
+      });
+      factory.applyComputedStyles(icChild, {
+        "font-size": new Css.Numeric(16, "px"),
+        "margin-right": CssParser.parseValue(
+          context.scope,
+          new CssTokenizer.Tokenizer("calc(960px - 40ic)", null),
+          "",
+        ),
+      });
+      factory.applyComputedStyles(fractionalChild, {
+        "font-size": new Css.Numeric(15.333, "px"),
+        "margin-left": CssParser.parseValue(
+          context.scope,
+          new CssTokenizer.Tokenizer("calc(960px - 40ch)", null),
+          "",
+        ),
+      });
+      const referenceStyle = getComputedStyle(reference);
+      expect(
+        Math.abs(
+          parseFloat(getComputedStyle(child).width) -
+            parseFloat(referenceStyle.width),
+        ),
+      ).toBeLessThan(0.02);
+      expect(
+        Math.abs(
+          parseFloat(getComputedStyle(emChild).marginLeft) -
+            parseFloat(referenceStyle.marginLeft),
+        ),
+      ).toBeLessThan(0.02);
+      expect(
+        Math.abs(
+          parseFloat(getComputedStyle(fractionalChild).marginLeft) -
+            parseFloat(getComputedStyle(fractionalReference).marginLeft),
+        ),
+      ).toBeLessThan(0.02);
+      expect(
+        Math.abs(
+          parseFloat(getComputedStyle(icChild).marginRight) -
+            parseFloat(referenceStyle.marginRight),
+        ),
+      ).toBeLessThan(0.02);
+    } finally {
+      parent.remove();
+    }
+  });
+
+  it("compensates lengths only for an inherited font size that is adjusted (Issue #1590)", function () {
+    const layoutUnitAdj = 0.25;
+    const lengths = "calc(960px - 40em)";
+    const context = new Exprs.Context(
+      new Exprs.LexicalScope(null),
+      800,
+      600,
+      16,
+      20,
+    );
+    context.fontMetrics = new FontMetrics(document);
+    const container = document.createElement("div");
+    container.style.cssText = `font-family:monospace;--viv-layoutUnitAdj:${layoutUnitAdj}px`;
+    document.body.append(container);
+    // An absolute font size in a function is not adjusted, so the em of a
+    // child resolves against the specified 16px already. The generated
+    // adjusted declaration of 16.25px computes to 16px as well, but em must
+    // be the 16.25px that is specified.
+    const cases = [
+      ["clamp(16px, 16px, 16px)", "16px"],
+      [`calc(16.25px - var(--viv-layoutUnitAdj))`, "16.25px"],
+    ];
+    try {
+      for (const [declaration, specified] of cases) {
+        const parent = container.appendChild(document.createElement("div"));
+        parent.style.fontSize = declaration;
+        const child = parent.appendChild(document.createElement("div"));
+        const reference = container.appendChild(document.createElement("div"));
+        reference.style.cssText = `font-size:${specified};margin-left:${lengths}`;
+        const factory = Object.create(Vgen.ViewFactory.prototype);
+        Object.assign(factory, {
+          context,
+          viewport: { window, layoutUnitAdj, layoutUnitPerPixel: 64 },
+          xmldoc: { url: document.URL },
+          sourceNode: child,
+          nodeContext: { parent: { viewNode: parent } },
+        });
+        factory.applyComputedStyles(child, {
+          "margin-left": CssParser.parseValue(
+            context.scope,
+            new CssTokenizer.Tokenizer(lengths, null),
+            "",
+          ),
+        });
+        expectFontMetricLength(
+          parseFloat(getComputedStyle(child).marginLeft),
+          parseFloat(getComputedStyle(reference).marginLeft),
+        );
+      }
+    } finally {
+      container.remove();
+    }
+  });
+
+  it("compensates lengths under a font-size function only when it keeps the adjustment (Issue #1590)", function () {
+    const layoutUnitAdj = 0.25;
+    const lengths = "calc(960px - 40em)";
+    const context = new Exprs.Context(
+      new Exprs.LexicalScope(null),
+      800,
+      600,
+      16,
+      20,
+    );
+    context.fontMetrics = new FontMetrics(document);
+    const parseValue = (text) =>
+      CssParser.parseValue(
+        context.scope,
+        new CssTokenizer.Tokenizer(text, null),
+        "",
+      );
+    const createFactory = (sourceNode, parent) => {
+      const factory = Object.create(Vgen.ViewFactory.prototype);
+      return Object.assign(factory, {
+        context,
+        viewport: { window, layoutUnitAdj, layoutUnitPerPixel: 64 },
+        xmldoc: { url: document.URL },
+        sourceNode,
+        nodeContext: { parent: { viewNode: parent } },
+      });
+    };
+    const container = document.createElement("div");
+    container.style.cssText = `font-family:monospace;font-size:calc(16.25px - var(--viv-layoutUnitAdj));--viv-layoutUnitAdj:${layoutUnitAdj}px`;
+    document.body.append(container);
+    // The 16.25px of the container is adjusted to 16px. An absolute argument
+    // that wins over the em, e.g. the 16.25px minimum of the first clamp(),
+    // gives a font size that the adjustment does not change, while the em of
+    // the last clamp() wins and keeps the adjustment.
+    const cases = [
+      ["clamp(16.25px, 1em, 24px)", "16.25px"],
+      ["max(12px, 0.5em)", "12px"],
+      ["clamp(10px, 1em, 24px)", "16.25px"],
+    ];
+    try {
+      for (const [declaration, specified] of cases) {
+        const parent = container.appendChild(document.createElement("div"));
+        const child = parent.appendChild(document.createElement("div"));
+        const reference = container.appendChild(document.createElement("div"));
+        reference.style.cssText = `font-size:${specified};margin-left:${lengths}`;
+        createFactory(parent, container).applyComputedStyles(parent, {
+          "font-size": parseValue(declaration),
+        });
+        createFactory(child, parent).applyComputedStyles(child, {
+          "margin-left": parseValue(lengths),
+        });
+        expectFontMetricLength(
+          parseFloat(getComputedStyle(child).marginLeft),
+          parseFloat(getComputedStyle(reference).marginLeft),
+        );
+      }
+      // An element that declares the inherited font size, e.g. with
+      // `font-size: inherit`, compensates its lengths like one that does not
+      // declare it.
+      for (const keyword of [Css.ident.inherit, Css.ident.unset]) {
+        const element = container.appendChild(document.createElement("div"));
+        const reference = container.appendChild(document.createElement("div"));
+        reference.style.cssText = `font-size:16.25px;margin-left:${lengths}`;
+        createFactory(element, container).applyComputedStyles(element, {
+          "font-size": keyword,
+          "margin-left": parseValue(lengths),
+        });
+        expectFontMetricLength(
+          parseFloat(getComputedStyle(element).marginLeft),
+          parseFloat(getComputedStyle(reference).marginLeft),
+        );
+      }
+    } finally {
+      container.remove();
+    }
+  });
+
+  it("measures the font metrics of font-family: initial in the initial font (Issue #1590)", function () {
+    if (Base.browserType !== "chromium") {
+      pending("Only Chromium floors the font size used for font metrics.");
+    }
+    const layoutUnitAdj = 0.0025;
+    const fontFamily = '"Hiragino Sans", "Noto Sans CJK JP", "Yu Gothic"';
+    const context = new Exprs.Context(
+      new Exprs.LexicalScope(null),
+      800,
+      600,
+      16,
+      20,
+    );
+    context.fontMetrics = new FontMetrics(document);
+    const parent = document.createElement("div");
+    parent.lang = "en";
+    parent.style.cssText = `font-family:${fontFamily};font-size:calc(16px - var(--viv-layoutUnitAdj));--viv-layoutUnitAdj:${layoutUnitAdj}px`;
+    const child = parent.appendChild(document.createElement("div"));
+    const reference = parent.appendChild(document.createElement("div"));
+    reference.style.cssText = "font-size:16px;font-family:initial;width:40ic";
+    document.body.append(parent);
+    const factory = Object.create(Vgen.ViewFactory.prototype);
+    Object.assign(factory, {
+      context,
+      viewport: {
+        window,
+        layoutUnitAdj,
+        layoutUnitPerPixel: 64 * window.devicePixelRatio,
+      },
+      xmldoc: { url: document.URL },
+      sourceNode: child,
+      nodeContext: { parent: { viewNode: parent } },
+    });
+    try {
+      // ic resolves against the quantized font size for a font that has 水,
+      // e.g. a Japanese font, and falls back to em for one that does not,
+      // e.g. the initial font for English in a headless browser. The child
+      // must be measured in the initial font, not in the parent's one.
+      if (
+        factory.isFontMetricQuantized("ic", {
+          "font-family": fontFamily,
+          lang: "en",
+        }) === factory.isFontMetricQuantized("ic", { lang: "en" })
+      ) {
+        pending("Needs a Japanese font and an initial font without 水.");
+      }
+      factory.applyComputedStyles(child, {
+        "font-family": Css.ident.initial,
+        width: new Css.Numeric(40, "ic"),
+      });
+      expect(
+        Math.abs(
+          parseFloat(getComputedStyle(child).width) -
+            parseFloat(getComputedStyle(reference).width),
+        ),
+      ).toBeLessThan(0.02);
     } finally {
       parent.remove();
     }

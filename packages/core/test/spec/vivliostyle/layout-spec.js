@@ -15,6 +15,7 @@
  * along with Vivliostyle.js.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+import * as adapt_diff from "../../../src/vivliostyle/diff";
 import * as adapt_layout from "../../../src/vivliostyle/layout";
 import * as adapt_layoutprocessor from "../../../src/vivliostyle/layout-processor";
 import * as adapt_vtree from "../../../src/vivliostyle/vtree";
@@ -66,6 +67,15 @@ describe("layout", function () {
         );
         expect(textNode.replaceData).not.toHaveBeenCalled();
       });
+      it("adds the length of the view text node to `offsetInNode` when nodeContext#after is true and the view text node starts in the middle of the source text.", function () {
+        // The view text continued from the previous page
+        nodeContext.after = true;
+        nodeContext.offsetInNode = 6;
+        textNode.data = "abcde­f ghij";
+        textNode.length = 11;
+        var newContext = breaker.breakTextNode(textNode, nodeContext, 8);
+        expect(newContext.offsetInNode).toEqual(17);
+      });
       it("removes characters after split point and inserts a hyphenation character when splits a text node at the soft-hyphen character.", function () {
         var newContext = breaker.breakTextNode(textNode, nodeContext, 13);
         expect(newContext.offsetInNode).toEqual(11);
@@ -108,6 +118,113 @@ describe("layout", function () {
         );
         expect(textNode.replaceData).toHaveBeenCalledWith(8, 9, "");
       });
+      it("records the inserted hyphenation character, so that the source text of the view text node can be read (Issue #2329).", function () {
+        var node = document.createTextNode("abcdeabcde\u00ADf ghij");
+        breaker.breakTextNode(node, nodeContext, 10);
+        expect(node.data).toEqual("abcdeabc_");
+        expect(adapt_vtree.getSourceText(node)).toEqual("abcdeabc");
+
+        node = document.createTextNode("abcdeabcde\u00ADf ghij");
+        breaker.breakTextNode(node, nodeContext, 13);
+        expect(node.data).toEqual("abcdeabcde_");
+        expect(adapt_vtree.getSourceText(node)).toEqual("abcdeabcde\u00AD");
+
+        node = document.createTextNode("abcdeabcde\u00ADf ghij");
+        breaker.breakTextNode(node, nodeContext, 15);
+        expect(node.data).toEqual("abcdeabcde\u00ADf ");
+        expect(adapt_vtree.getSourceText(node)).toEqual("abcdeabcde\u00ADf ");
+      });
+      it("inserts a zero width joiner after the soft hyphen in the source text when the view text node starts in the middle of it.", function () {
+        // The view of an Arabic word with a soft hyphen, split from the source
+        // text after an ideograph (e.g., by the text-spacing polyfill)
+        textNode.data = "\u0627\u0628\u00AD\u062C\u062F";
+        textNode.length = 5;
+        nodeContext.preprocessedTextContent = [
+          [0, "\u6F22\u0627\u0628\u00AD\u062C\u062F"],
+        ];
+        nodeContext.offsetInNode = 1;
+        var newContext = breaker.breakTextNode(textNode, nodeContext, 5);
+        expect(newContext.offsetInNode).toEqual(4);
+        expect(
+          adapt_diff
+            .restoreNewText(newContext.preprocessedTextContent)
+            .slice(newContext.offsetInNode),
+        ).toEqual("\u200D\u062C\u062F");
+      });
+      it("inserts a zero width joiner after the soft hyphen in the change containing it.", function () {
+        textNode.data = "\u0627\u0628\u00AD\u062C\u062F";
+        textNode.length = 5;
+        nodeContext.preprocessedTextContent = [
+          [0, "ab"],
+          [1, "\u00AD"],
+          [0, "\u0627\u0628\u00AD\u062C\u062F"],
+        ];
+        nodeContext.offsetInNode = 3;
+        var newContext = breaker.breakTextNode(textNode, nodeContext, 5);
+        expect(newContext.offsetInNode).toEqual(6);
+        expect(newContext.preprocessedTextContent[2][1]).toEqual(
+          "\u0627\u0628\u00AD\u200D\u062C\u062F",
+        );
+      });
+    });
+  });
+
+  describe("BlockLayoutProcessor#clearOverflownViewNodes", function () {
+    function layOutFloat(floatSide) {
+      const parent = document.createElement("section");
+      const floatElement = document.createElement("figure");
+      parent.appendChild(floatElement);
+      const nodeContext = new adapt_vtree.NodeContext(
+        {},
+        null,
+        0,
+        new adapt_layoutprocessor.BlockFormattingContext(null),
+      );
+      nodeContext.viewNode = floatElement;
+      nodeContext.floatSide = floatSide;
+      // Taken before the float is laid out, as the start of a column is.
+      const initialNodeContext = nodeContext.copy();
+      const column = Object.create(adapt_layout.Column.prototype);
+      column.findFootnoteCallElement = () => null;
+      const anchor = column.setFloatAnchorViewNode(nodeContext).viewNode;
+      parent.appendChild(document.createElement("p"));
+      return { parent, anchor, initialNodeContext };
+    }
+
+    it("clears from the anchor of a page float laid out after the node context was taken (Issue #2328)", function () {
+      const { parent, anchor, initialNodeContext } = layOutFloat("top");
+      expect(initialNodeContext.viewNode.parentNode).toBe(null);
+      expect(anchor.parentNode).toBe(parent);
+
+      adapt_layoutprocessor.blockLayoutProcessor.clearOverflownViewNodes(
+        null,
+        null,
+        initialNodeContext,
+        true,
+      );
+      expect(parent.childNodes.length).toBe(0);
+    });
+
+    it("removes only the content after the anchor when the float is kept", function () {
+      const { parent, anchor, initialNodeContext } = layOutFloat("top");
+      adapt_layoutprocessor.blockLayoutProcessor.clearOverflownViewNodes(
+        null,
+        null,
+        initialNodeContext,
+        false,
+      );
+      expect(Array.from(parent.childNodes)).toEqual([anchor]);
+    });
+
+    it("does not map the view node of a footnote to its anchor", function () {
+      const { parent, initialNodeContext } = layOutFloat("footnote");
+      adapt_layoutprocessor.blockLayoutProcessor.clearOverflownViewNodes(
+        null,
+        null,
+        initialNodeContext,
+        true,
+      );
+      expect(parent.childNodes.length).toBe(2);
     });
   });
 

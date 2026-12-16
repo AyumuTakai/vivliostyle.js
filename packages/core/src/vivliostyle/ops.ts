@@ -49,12 +49,14 @@ import * as Net from "./net";
 import * as PageFloats from "./page-floats";
 import * as CssPage from "./css-page";
 import * as Plugin from "./plugin";
+import * as PseudoElement from "./pseudo-element";
 import * as PageMaster from "./page-master";
 import * as Scripts from "./scripts";
 import * as TaskUtil from "./task-util";
 import * as TextPolyfill from "./text-polyfill";
 import * as Vgen from "./vgen";
 import * as Vtree from "./vtree";
+import * as WhiteSpaceTrim from "./white-space-trim";
 import * as XmlDoc from "./xml-doc";
 import { Layout as LayoutType, PageFloats as PageFloatsType } from "./types";
 import {
@@ -62,6 +64,8 @@ import {
   UserAgentCounterStylesCss,
   UserAgentPageCss,
   UserAgentTocCss,
+  UserAgentXml,
+  UserAgentXmlCss,
 } from "./assets";
 
 /**
@@ -193,7 +197,7 @@ export class Style {
         viewportWidth,
         viewportHeight,
         fontSize,
-        fontSize * Exprs.defaultPreferencesInstance.lineHeight,
+        fontSize * Exprs.fallbackLineHeightRatio,
       );
       const viewportProps = CssCascade.mergeAll(context, this.viewportProps);
       const width = viewportProps["width"] as CssCascade.CascadeValue;
@@ -247,27 +251,35 @@ function collectFormattingContextStates(
 ): Map<Vtree.FormattingContext, any> {
   const states = new Map<Vtree.FormattingContext, any>();
   const collectFromStep = (step: Vtree.NodePositionStep): void => {
-    if (step.formattingContext && !states.has(step.formattingContext)) {
-      states.set(step.formattingContext, step.formattingContext.saveState());
+    const fc = step.formattingContext;
+    if (fc && !states.has(fc)) {
+      states.set(fc, fc.saveState());
+      // The state can hold positions with the formatting contexts of nested
+      // boxes, e.g. a nested table broken in a broken table cell (#2313).
+      for (const chunkPosition of fc.getStateChunkPositions?.() ?? []) {
+        collectFromChunkPosition(chunkPosition);
+      }
     }
     if (step.shadowSibling) {
       collectFromStep(step.shadowSibling);
     }
   };
+  const collectFromChunkPosition = (
+    chunkPosition: Vtree.ChunkPosition,
+  ): void => {
+    for (const step of chunkPosition.primary.steps) {
+      collectFromStep(step);
+    }
+    for (const floatPos of chunkPosition.floats ?? []) {
+      for (const step of floatPos.steps) {
+        collectFromStep(step);
+      }
+    }
+  };
   for (const name in layoutPosition.flowPositions) {
     const flowPos = layoutPosition.flowPositions[name];
     for (const fcp of flowPos.positions) {
-      const primary = fcp.chunkPosition.primary;
-      for (const step of primary.steps) {
-        collectFromStep(step);
-      }
-      if (fcp.chunkPosition.floats) {
-        for (const floatPos of fcp.chunkPosition.floats) {
-          for (const step of floatPos.steps) {
-            collectFromStep(step);
-          }
-        }
-      }
+      collectFromChunkPosition(fcp.chunkPosition);
     }
   }
   return states;
@@ -332,6 +344,12 @@ export class StyleInstance
   stylerMap: { [key: string]: CssStyler.Styler };
   currentLayoutPosition: Vtree.LayoutPosition | null = null;
   layoutPositionAtPageStart: Vtree.LayoutPosition | null = null;
+  /**
+   * Flow chunks encountered during the layout of the current page, in the
+   * order they were encountered. See restoreLayoutPosition().
+   */
+  private encounteredFlowChunks: Vtree.FlowChunkPosition[] = [];
+  private encounteredFlowChunkCountAtPageStart = 0;
   currentCascadedPageStyle: CssCascade.ElementStyle | null = null;
   lookupOffset: number = 0;
   faces: Font.DocumentFaces;
@@ -380,7 +398,7 @@ export class StyleInstance
       viewport.width,
       viewport.height,
       viewport.fontSize,
-      viewport.fontSize * pref.lineHeight,
+      viewport.fontSize * Exprs.fallbackLineHeightRatio,
     );
     this.lang = xmldoc.lang || defaultLang;
     this.fontLanguage = this.lang;
@@ -585,7 +603,7 @@ export class StyleInstance
       instance.rootFontMetricsReady = false;
       instance.isRelativeRootFontSize = null;
       instance.rootLineHeight =
-        instance.initialFontSize * instance.pref.lineHeight;
+        instance.initialFontSize * Exprs.fallbackLineHeightRatio;
       instance.isRootLineHeightFromRelativeCalc = false;
       instance.pageSheetSize = {};
       instance.initializeLayout();
@@ -637,7 +655,7 @@ export class StyleInstance
         this.pageWidth(),
         this.pageHeight(),
         this.initialFontSize,
-        this.initialFontSize * Exprs.defaultPreferencesInstance.lineHeight,
+        this.initialFontSize * Exprs.fallbackLineHeightRatio,
       );
       const counterListener = this.counterStore.createCounterListener(
         xmldoc.url,
@@ -696,7 +714,46 @@ export class StyleInstance
         flowChunk,
       );
       flowPosition.positions.push(flowChunkPosition);
+      this.encounteredFlowChunks.push(flowChunkPosition.clone());
     }
+  }
+
+  /**
+   * Returns a copy of a layout position snapshot to retry the layout from,
+   * with the flow chunks encountered after the snapshot was taken added.
+   *
+   * The styler reports each flow chunk only once, when it styles the element,
+   * and it may style elements far ahead of the current layout position (e.g.
+   * all children of the body when checking repeat-on-break). Without this, a
+   * flow chunk encountered in a layout attempt that is retried from an earlier
+   * snapshot would be lost, and its content would never be laid out.
+   * (Issue #2269)
+   * @param snapshot The layout position to retry the layout from
+   * @param encounteredFlowChunkCount The length of encounteredFlowChunks when
+   *     the snapshot was taken
+   */
+  private restoreLayoutPosition(
+    snapshot: Vtree.LayoutPosition,
+    encounteredFlowChunkCount: number,
+  ): Vtree.LayoutPosition {
+    const cp = snapshot.clone();
+    for (
+      let i = encounteredFlowChunkCount;
+      i < this.encounteredFlowChunks.length;
+      i++
+    ) {
+      const flowChunkPosition = this.encounteredFlowChunks[i];
+      const flowChunk = flowChunkPosition.flowChunk;
+      let flowPosition = cp.flowPositions[flowChunk.flowName];
+      if (!flowPosition) {
+        flowPosition = new Vtree.FlowPosition();
+        cp.flowPositions[flowChunk.flowName] = flowPosition;
+      }
+      if (!flowPosition.positions.some((p) => p.flowChunk === flowChunk)) {
+        flowPosition.positions.push(flowChunkPosition.clone());
+      }
+    }
+    return cp;
   }
 
   override evalSupportsTest(
@@ -808,17 +865,7 @@ export class StyleInstance
     let offset = Number.POSITIVE_INFINITY;
     for (let i = 0; i < flowPosition.positions.length; i++) {
       const pos = flowPosition.positions[i].chunkPosition.primary;
-      let node = pos.steps[0].node;
-      let offsetInNode = pos.offsetInNode;
-      let after = pos.after;
-      let k = 0;
-      while (node.ownerDocument != this.xmldoc.document) {
-        k++;
-        node = pos.steps[k].node;
-        after = false;
-        offsetInNode = 0;
-      }
-      const chunkOffset = this.xmldoc.getNodeOffset(node, offsetInNode, after);
+      const chunkOffset = this.getNodePositionOffset(pos);
       if (chunkOffset < offset) {
         offset = chunkOffset;
       }
@@ -832,9 +879,19 @@ export class StyleInstance
     let after = position.after;
     let k = 0;
     while (node.ownerDocument != this.xmldoc.document) {
+      // A position in generated content maps to the start of its host
+      // element, except the position after a consumed ::after (e.g. after
+      // the anchor of a float on ::after), which maps to the host's end.
+      // Content of an ::after not yet consumed still belongs to the host.
+      // (Issue #747)
+      const consumedAfterPseudo =
+        k === 0 &&
+        position.after &&
+        node.nodeType === 1 &&
+        PseudoElement.getPseudoName(node as Element) === "after";
       k++;
       node = position.steps[k].node;
-      after = false;
+      after = consumedAfterPseudo;
       offsetInNode = 0;
     }
     return this.xmldoc.getNodeOffset(node, offsetInNode, after);
@@ -1306,15 +1363,39 @@ export class StyleInstance
   ): void {
     this.pageGroupPageCounts = Object.create(null);
     this.currentPageGroupDocument = null;
+    // Keep currentLayoutPosition empty, as between pages, so that
+    // getPageStartOffset() does not look ahead with the styler.
+    const savedLayoutPosition = this.currentLayoutPosition;
+    this.currentLayoutPosition = null;
+    const pageNumberContextDepth = this.getPageNumberContextDepth();
 
     for (
       let previousPageIndex = 0;
       previousPageIndex < pageIndexToRender;
       previousPageIndex++
     ) {
-      const previousLayoutPosition = layoutPositions[previousPageIndex] || null;
+      const savedPosition = layoutPositions[previousPageIndex];
+      if (!savedPosition) {
+        // The first page of a document has no saved start position.
+        this.updatePageGroupPageIndices(null);
+        continue;
+      }
+      // A saved page-start position still has the page number and the
+      // isBlankPage flag of the previous page. Replay what layoutNextPage()
+      // does before it calls updatePageGroupPageIndices(), evaluating the
+      // page side with this page's own page number. (Issue #2302)
+      const previousLayoutPosition = savedPosition.clone();
+      this.pushPageNumberContext(previousLayoutPosition.page);
+      this.clearScope(this.style.pageScope);
+      const startSide = previousLayoutPosition.startSideOfFlow("body");
+      previousLayoutPosition.isBlankPage =
+        Break.isSpreadBreakValue(startSide) && this.matchPageSide(startSide);
+      previousLayoutPosition.page++;
       this.updatePageGroupPageIndices(previousLayoutPosition);
+      this.restorePageNumberContextDepth(pageNumberContextDepth);
     }
+    this.currentLayoutPosition = savedLayoutPosition;
+    this.clearScope(this.style.pageScope);
   }
 
   /**
@@ -1361,6 +1442,17 @@ export class StyleInstance
       {
         acceptNode: (node) => {
           const element = node as Element;
+          // Skip a whole subtree that ends before the offset, so that each
+          // page does not walk all the preceding elements of the document.
+          // Use only an already computed offset of the next sibling:
+          // getElementOffset() would index all the content up to it. A
+          // sibling before the offset has already been styled and indexed.
+          const nextOffset = element.nextElementSibling?.getAttribute(
+            Base.ELEMENT_OFFSET_ATTR,
+          );
+          if (nextOffset && parseInt(nextOffset, 10) <= offset) {
+            return NodeFilter.FILTER_REJECT;
+          }
           if (!this.isNormalFlowElement(element)) {
             return NodeFilter.FILTER_REJECT;
           }
@@ -1626,6 +1718,8 @@ export class StyleInstance
       // update layoutPositionAtPageStart since startSide of FlowChunks may be
       // updated
       this.layoutPositionAtPageStart = cp.clone();
+      this.encounteredFlowChunkCountAtPageStart =
+        this.encounteredFlowChunks.length;
       this.initLingering();
       this.clearScope(this.style.pageScope);
 
@@ -1701,12 +1795,13 @@ export class StyleInstance
   ): PageFloats.RootPageFloatLayoutContext {
     const originalRootPageFloatLayoutContext = this.rootPageFloatLayoutContext;
     this.rootPageFloatLayoutContext =
-      PageFloats.RootPageFloatLayoutContext.createRoot();
+      originalRootPageFloatLayoutContext.createIsolatedRoot();
     if (previousPageFloatLayoutContext) {
       this.rootPageFloatLayoutContext.addPageFloatLayoutContextAsPreviousSibling(
         previousPageFloatLayoutContext,
       );
     }
+    this.isolatedRelayouts.push([]);
     return originalRootPageFloatLayoutContext;
   }
 
@@ -1714,6 +1809,61 @@ export class StyleInstance
     originalRootPageFloatLayoutContext: PageFloats.RootPageFloatLayoutContext,
   ): void {
     this.rootPageFloatLayoutContext = originalRootPageFloatLayoutContext;
+    const relayouts = this.isolatedRelayouts.pop() ?? [];
+    for (const relayout of relayouts) {
+      if (
+        !originalRootPageFloatLayoutContext.replaceChild(
+          relayout.previous,
+          relayout.current,
+        )
+      ) {
+        // The previous layout is in a root context further out.
+        this.isolatedRelayouts.at(-1)?.push(relayout);
+      }
+    }
+  }
+
+  /**
+   * The page float layout contexts of the pages laid out again in isolated
+   * root contexts, with those of their previous layouts, for each level of
+   * isolation.
+   */
+  private isolatedRelayouts: {
+    previous: PageFloatsType.AttachedPageFloatLayoutContext;
+    current: PageFloatsType.AttachedPageFloatLayoutContext;
+  }[][] = [];
+
+  /**
+   * After a page is laid out again in an isolated root context, the root
+   * context it is isolated from still has the page float layout context of
+   * its previous layout. Replace it when the isolation ends, so that the pages
+   * laid out after it continue from the new layout, e.g. with the page floats
+   * deferred from it, not with those deferred from the previous layout, which
+   * may be shown again on the following pages. (Issue #2326)
+   */
+  replacePageFloatLayoutContextOfPreviousLayout(
+    previous: PageFloatsType.AttachedPageFloatLayoutContext | null,
+    current: PageFloatsType.AttachedPageFloatLayoutContext | null,
+  ): void {
+    if (previous && current && previous !== current) {
+      this.isolatedRelayouts.at(-1)?.push({ previous, current });
+    }
+  }
+
+  /**
+   * Before a page is laid out again, remove the page float layout context of
+   * its previous layout if it is the last one in the root context. Otherwise
+   * the new context would continue the floats deferred from the previous
+   * layout of the same page instead of those deferred from the preceding
+   * page, and lose the page floats and footnotes deferred to this page
+   * (Issue #2312).
+   */
+  removePageFloatLayoutContextOfPreviousLayout(
+    context: PageFloatsType.AttachedPageFloatLayoutContext | null,
+  ): void {
+    if (context) {
+      this.rootPageFloatLayoutContext.removeLastChild(context);
+    }
   }
 
   hasActiveRootPageFloatLayoutContext(): boolean {
@@ -2120,6 +2270,8 @@ export class StyleInstance
         null,
       );
     const positionAtColumnStart = this.currentLayoutPosition.clone();
+    const encounteredFlowChunkCountAtColumnStart =
+      this.encounteredFlowChunks.length;
     let column: LayoutType.Column;
     for (;;) {
       const layoutConstraint = this.createLayoutConstraint(
@@ -2135,20 +2287,23 @@ export class StyleInstance
         let columnBoxHeight: number;
         if (layoutContainer.vertical) {
           const columnY =
-            (layoutContainer.rtl
+            (layoutContainer.getInlineDir() < 0
               ? columnCount - currentColumnIndex - 1
               : currentColumnIndex) *
               (columnWidth + columnGap) +
             layoutContainer.paddingTop;
           const outerWidth = parseFloat(boxContainer.style.width);
           columnLeft =
-            layoutContainer.paddingLeft + outerWidth - layoutContainer.width;
+            layoutContainer.paddingLeft +
+            (layoutContainer.getBoxDir() < 0
+              ? outerWidth - layoutContainer.width
+              : 0);
           columnBoxWidth = layoutContainer.width;
           columnTop = columnY;
           columnBoxHeight = columnWidth;
         } else {
           const columnX =
-            (layoutContainer.rtl
+            (layoutContainer.getInlineDir() < 0
               ? columnCount - currentColumnIndex - 1
               : currentColumnIndex) *
               (columnWidth + columnGap) +
@@ -2168,6 +2323,7 @@ export class StyleInstance
           layoutConstraint,
           columnPageFloatLayoutContext,
           {
+            writingMode: layoutContainer.writingMode,
             vertical: layoutContainer.vertical,
             rtl: layoutContainer.rtl,
             snapWidth: layoutContainer.snapWidth,
@@ -2227,7 +2383,10 @@ export class StyleInstance
           !regionPageFloatLayoutContext.isInvalidated()
         ) {
           column.pageFloatLayoutContext.validate();
-          this.currentLayoutPosition = positionAtColumnStart.clone();
+          this.currentLayoutPosition = this.restoreLayoutPosition(
+            positionAtColumnStart,
+            encounteredFlowChunkCountAtColumnStart,
+          );
           if (column.element !== boxContainer) {
             boxContainer.removeChild(column.element);
           }
@@ -2241,6 +2400,35 @@ export class StyleInstance
     return column;
   }
 
+  getPagePageFloatLayoutContext(
+    pageMaster: PageMaster.PageMasterInstance,
+    isTocBox: boolean,
+    pageSide: Constants.PageSide,
+  ): PageFloats.UnattachedPageFloatLayoutContext {
+    // Page floats use the page area's resolved axes, including propagation
+    // from body. Keep the page context unchanged for margin box inheritance.
+    let pageAreaBox: PageMaster.PageBoxInstance &
+      PageMaster.PageAreaEstablishing = pageMaster;
+    while (pageAreaBox.pageAreaEstablishingChild) {
+      pageAreaBox = pageAreaBox.pageAreaEstablishingChild;
+    }
+    const direction = isTocBox
+      ? pageMaster.getProp(this, "direction") || Css.ident.ltr
+      : pageAreaBox.rtl
+        ? Css.ident.rtl
+        : Css.ident.ltr;
+    return PageFloats.PageFloatLayoutContext.create(
+      this.rootPageFloatLayoutContext,
+      PageFloats.FloatReference.PAGE,
+      null,
+      null,
+      Css.getName(isTocBox ? "horizontal-tb" : pageAreaBox.writingMode),
+      direction,
+      null,
+      pageSide,
+    );
+  }
+
   getRegionPageFloatLayoutContext(
     pagePageFloatLayoutContext: PageFloats.AttachedPageFloatLayoutContext,
     boxInstance: PageMaster.PageBoxInstance,
@@ -2248,7 +2436,7 @@ export class StyleInstance
     flowName: string,
   ): PageFloats.AttachedPageFloatLayoutContext {
     Asserts.assert(boxInstance instanceof PageMaster.PartitionInstance);
-    const writingMode = boxInstance.getProp(this, "writing-mode") || null;
+    const writingMode = Css.getName(boxInstance.writingMode);
     const direction = boxInstance.getProp(this, "direction") || null;
     return PageFloats.PageFloatLayoutContext.createWithContainer(
       layoutContainer,
@@ -2273,6 +2461,8 @@ export class StyleInstance
     columnCount: number,
   ): Promise<LayoutType.Column[] | null> {
     const positionAtContainerStart = this.currentLayoutPosition.clone();
+    const encounteredFlowChunkCountAtContainerStart =
+      this.encounteredFlowChunks.length;
     const regionPageFloatLayoutContext = this.getRegionPageFloatLayoutContext(
       pagePageFloatLayoutContext,
       boxInstance,
@@ -2282,7 +2472,10 @@ export class StyleInstance
     let isFirstTime = true;
 
     const layoutColumns = async () => {
-      this.currentLayoutPosition = positionAtContainerStart.clone();
+      this.currentLayoutPosition = this.restoreLayoutPosition(
+        positionAtContainerStart,
+        encounteredFlowChunkCountAtContainerStart,
+      );
       const columns = await this.layoutFlowColumns(
         page,
         boxInstance,
@@ -2348,6 +2541,8 @@ export class StyleInstance
     forceNonFitting: boolean,
   ): Promise<LayoutType.Column[] | null> {
     const positionAtContainerStart = this.currentLayoutPosition.clone();
+    const encounteredFlowChunkCountAtContainerStart =
+      this.encounteredFlowChunks.length;
     // Save formatting context states so they can be restored on region-level
     // retry (e.g., when footnotes invalidate the page float context).
     // LayoutPosition.clone() shares formatting context objects by reference
@@ -2431,7 +2626,10 @@ export class StyleInstance
       }
       if (regionPageFloatLayoutContext.isInvalidated()) {
         columnIndex = 0;
-        this.currentLayoutPosition = positionAtContainerStart.clone();
+        this.currentLayoutPosition = this.restoreLayoutPosition(
+          positionAtContainerStart,
+          encounteredFlowChunkCountAtContainerStart,
+        );
         // Restore formatting context states on region-level retry
         // (Issue #1663)
         restoreFormattingContextStates(savedRegionFCStates);
@@ -2500,6 +2698,7 @@ export class StyleInstance
     }
 
     const container = new Vtree.Container(boxContainer);
+    container.writingMode = boxInstance.writingMode;
     container.vertical = boxInstance.vertical;
     container.rtl = boxInstance.rtl;
     container.borderBoxSizing = boxInstance.borderBoxSizing;
@@ -2615,6 +2814,21 @@ export class StyleInstance
         page.fetchers.push(fetcher);
       }
       if (innerContainerTag == "span") {
+        const whiteSpaceTrim = WhiteSpaceTrim.resolveWhiteSpaceTrim(
+          boxInstance.getProp(this, "white-space-trim"),
+          null,
+        );
+        if (whiteSpaceTrim) {
+          // Page-margin generated content bypasses ViewFactory's text
+          // preprocessing and closing-element trim hooks.
+          WhiteSpaceTrim.registerViewElement(
+            innerContainer,
+            { display: Css.ident.block },
+            1,
+            whiteSpaceTrim,
+          );
+          WhiteSpaceTrim.trimGeneratedContent(innerContainer);
+        }
         // text-spacing & hanging-punctuation on margin boxes
         TextPolyfill.processGeneratedContent(
           innerContainer,
@@ -2966,14 +3180,51 @@ export class StyleInstance
     }
   }
 
-  noMorePrimaryFlows(cp: Vtree.LayoutPosition): boolean {
-    for (const flowName in this.primaryFlows) {
-      const flowPosition = cp.flowPositions[flowName];
-      if (flowPosition && flowPosition.positions.length > 0) {
+  /**
+   * Returns if the primary flows have no more content to lay out.
+   * @param checkRootFlowChunk If true, the flow chunk of the root element is
+   *     not counted when it has no content of its own, which may style the
+   *     rest of the document to find out. Otherwise it is always counted.
+   */
+  noMorePrimaryFlows(
+    cp: Vtree.LayoutPosition,
+    checkRootFlowChunk?: boolean,
+  ): boolean {
+    let remaining = this.remainingPrimaryFlowChunks(cp);
+    if (remaining === "root") {
+      // A root element whose content was all moved into other flows has
+      // nothing left to lay out, so it must not generate a page of its own.
+      // (Issue #434)
+      if (!checkRootFlowChunk || this.styler.rootFlowChunkHasContent()) {
         return false;
       }
+      // Styling ahead to find that out may have encountered more flow chunks.
+      remaining = this.remainingPrimaryFlowChunks(cp);
     }
-    return true;
+    return remaining !== "other";
+  }
+
+  /**
+   * Returns what remains in the primary flows: nothing ("none"), only the flow
+   * chunk of the root element ("root"), or another flow chunk ("other").
+   */
+  private remainingPrimaryFlowChunks(
+    cp: Vtree.LayoutPosition,
+  ): "none" | "root" | "other" {
+    let remaining: "none" | "root" = "none";
+    for (const flowName in this.primaryFlows) {
+      const flowPosition = cp.flowPositions[flowName];
+      if (!flowPosition) {
+        continue;
+      }
+      for (const position of flowPosition.positions) {
+        if (position.flowChunk.element !== this.styler.root) {
+          return "other";
+        }
+        remaining = "root";
+      }
+    }
+    return remaining;
   }
 
   private hasSameFlowPositions(
@@ -3062,6 +3313,11 @@ export class StyleInstance
 
     this.pageBreaks = {};
     if (cp) {
+      // The page may be laid out again after the following pages have changed
+      // the states of the formatting contexts at its start (Issue #2313).
+      if (cp.formattingContextStates) {
+        restoreFormattingContextStates(cp.formattingContextStates);
+      }
       this.currentLayoutPosition = cp.clone();
       this.styler.replayFlowElementsFromOffset(cp.highestSeenOffset);
     } else {
@@ -3074,6 +3330,12 @@ export class StyleInstance
     this.invalidPageAreaOnCurrentPage = false;
     cp = this.currentLayoutPosition;
 
+    // Drop page-scope values (e.g. page-number, recto-page) cached before
+    // currentLayoutPosition was set. A target-counter() rerender starts with
+    // empty scopes and may cache a stale page-number before reaching here,
+    // which made matchPageSide() wrongly mark this page as a blank page.
+    // (Issue #2300)
+    this.clearScope(this.style.pageScope);
     const startSide = cp.startSideOfFlow("body");
     cp.isBlankPage =
       Break.isSpreadBreakValue(startSide) && this.matchPageSide(startSide);
@@ -3122,6 +3384,8 @@ export class StyleInstance
 
     this.clearScope(this.style.pageScope);
     this.layoutPositionAtPageStart = cp.clone();
+    this.encounteredFlowChunks = [];
+    this.encounteredFlowChunkCountAtPageStart = 0;
     // Save formatting context states at the beginning of page layout for
     // restoration when page-level retry occurs (Issue #1663).
     // Formatting contexts (e.g., TableFormattingContext with cellBreakPositions)
@@ -3218,6 +3482,17 @@ export class StyleInstance
       );
       this.setPageSizeAndBleed(evaluatedPageSizeAndBleed, page);
 
+      // page-orientation is applied to the printed page (Issue #1993)
+      const pageOrientation = CssPage.resolvePageOrientation(
+        cascadedPageStyle as any,
+      );
+      if (pageOrientation !== "upright") {
+        page.container.setAttribute(
+          "data-vivliostyle-page-orientation",
+          pageOrientation,
+        );
+      }
+
       CssPage.addPrinterMarks(
         cascadedPageStyle,
         evaluatedPageSizeAndBleed,
@@ -3228,23 +3503,15 @@ export class StyleInstance
         evaluatedPageSizeAndBleed.bleedOffset + evaluatedPageSizeAndBleed.bleed;
     }
 
-    const writingMode =
-      (!isTocBox && pageMaster.getProp(this, "writing-mode")) ||
-      Css.ident.horizontal_tb;
-
-    this.pageVertical = writingMode != Css.ident.horizontal_tb;
-
-    const direction = pageMaster.getProp(this, "direction") || Css.ident.ltr;
-    const pageFloatLayoutContext = PageFloats.PageFloatLayoutContext.create(
-      this.rootPageFloatLayoutContext,
-      PageFloats.FloatReference.PAGE,
-      null,
-      null,
-      writingMode,
-      direction,
-      null,
+    const pageFloatLayoutContext = this.getPagePageFloatLayoutContext(
+      pageMaster,
+      isTocBox,
       page.side,
     );
+    // Logical viewport units follow the used page-area mode, including body
+    // propagation. The page master's computed mode still governs inheritance.
+    this.pageVertical =
+      pageFloatLayoutContext.writingMode !== Css.ident.horizontal_tb;
     let attachedPageFloatLayoutContext: PageFloats.AttachedPageFloatLayoutContext | null =
       null;
     for (;;) {
@@ -3265,10 +3532,25 @@ export class StyleInstance
       if (!pageFloatLayoutContext.isInvalidated()) {
         break;
       }
-      this.currentLayoutPosition = this.layoutPositionAtPageStart.clone();
+      this.currentLayoutPosition = this.restoreLayoutPosition(
+        this.layoutPositionAtPageStart,
+        this.encounteredFlowChunkCountAtPageStart,
+      );
       // Restore formatting context states on page-level retry
       // (Issue #1663)
       restoreFormattingContextStates(savedPageFCStates);
+      // The values of string() and element() evaluated for the
+      // discarded attempt, e.g. from a heading that moves to the next
+      // page, must be evaluated again for the margin boxes (#2315).
+      for (const expr of this.counterStore.runningValueExprs) {
+        this.forgetVal(expr);
+      }
+      // So must the values of target-counter() and target-text(), e.g.
+      // of a page float laid out on the page in the discarded attempt
+      // and deferred to the next page (Issue #2345).
+      for (const expr of this.counterStore.targetValueExprs) {
+        this.forgetVal(expr);
+      }
       pageFloatLayoutContext.validate();
       // Clear bleedBox children before retry to avoid duplicate page-box elements
       while (page.bleedBox.lastChild) {
@@ -3276,6 +3558,10 @@ export class StyleInstance
       }
     }
     page.pageFloatLayoutContext = attachedPageFloatLayoutContext;
+    // Size the margin boxes with the values of the targets laid out so
+    // far, including those on this page, in their running elements.
+    // (Issue #2342)
+    this.counterStore.updateRunningElementValues(page.container);
     pageMaster.adjustPageLayout(this, page, this.clientLayout);
     if (!isTocBox) {
       this.processLinger();
@@ -3292,18 +3578,22 @@ export class StyleInstance
         }
       });
     }
+    // Check this while cp is still the current layout position: the check
+    // may style the rest of the document, and the flow chunks found there
+    // must be added to cp.
+    const noMorePrimaryFlows = this.noMorePrimaryFlows(cp, true);
     this.currentLayoutPosition = this.layoutPositionAtPageStart = null;
+    this.encounteredFlowChunks = [];
     cp.highestSeenOffset = this.styler.getReachedOffset();
     const triggers = this.style.store.getTriggersForDoc(this.xmldoc);
     page.finish(triggers, this.clientLayout);
     if (attachedPageFloatLayoutContext) {
       releaseBreakPositions(attachedPageFloatLayoutContext);
     }
-    if (
-      this.noMorePrimaryFlows(cp) &&
-      !this.hasActiveRootPageFloatLayoutContext()
-    ) {
+    if (noMorePrimaryFlows && !this.hasActiveRootPageFloatLayoutContext()) {
       cp = null;
+    } else {
+      cp.formattingContextStates = collectFormattingContextStates(cp);
     }
     return cp;
   }
@@ -3615,8 +3905,10 @@ export type StyleSheetParam =
 
 export type StyleSource = StyleSheetParam & {
   flavor: CssParser.StylesheetFlavor;
-  classes: string | null;
   media: string | null;
+  // URL of the document that embeds the style sheet text, against which
+  // fragment-only URLs are resolved (see CssParser.Parser.documentURL)
+  documentURL?: string;
 };
 
 function toStyleSource(
@@ -3627,12 +3919,12 @@ function toStyleSource(
     const url = stylesheet.url
       ? Base.resolveURL(Base.convertSpecialURL(stylesheet.url), Base.baseURL)
       : stylesheet.url;
-    return { url, text: stylesheet.text, flavor, classes: null, media: null };
+    return { url, text: stylesheet.text, flavor, media: null };
   }
   const url = stylesheet.url
     ? Base.resolveURL(Base.convertSpecialURL(stylesheet.url), Base.baseURL)
     : stylesheet.url;
-  return { url, flavor, classes: null, media: null };
+  return { url, flavor, media: null };
 }
 
 export function parseOPSResource(
@@ -3649,6 +3941,10 @@ export class OPSDocStore extends Net.ResourceStore<XmlDoc.XMLDocHolder> {
   triggersByDocURL: { [key: string]: Vtree.Trigger[] } = {};
   validatorSet: CssValidator.ValidatorSet = CssValidator.baseValidatorSet();
   private styleSheets: StyleSource[] = [];
+  private publicationStyleSheets: StyleSource[] = [];
+  private publicationStyleSheetDocURLs: Set<string> = new Set();
+  private docByURL: { [url: string]: XmlDoc.XMLDocHolder } = {};
+  private requestedURLByDocURL: { [url: string]: string } = {};
   protected triggerSingleDocumentPreprocessing: boolean = false;
 
   protected constructor(
@@ -3662,6 +3958,41 @@ export class OPSDocStore extends Net.ResourceStore<XmlDoc.XMLDocHolder> {
 
   getStyleForDoc(xmldoc: XmlDoc.XMLDocHolder): Style {
     return this.styleByDocURL[xmldoc.url];
+  }
+
+  /**
+   * The built-in user-agent.xml is created from the embedded source instead
+   * of being fetched and processed as a document.
+   */
+  protected override async fetchInner(
+    url: string,
+    opt_required?: boolean,
+    opt_message?: string,
+  ): Promise<XmlDoc.XMLDocHolder | null> {
+    if (url !== Base.userAgentXmlURL) {
+      return super.fetchInner(url, opt_required, opt_message);
+    }
+    // Only the style sheet for the templates applies to user-agent.xml.
+    const style = await this.loadStyle(
+      [
+        {
+          url,
+          text: UserAgentXmlCss,
+          flavor: CssParser.StylesheetFlavor.USER_AGENT,
+          media: null,
+        },
+      ],
+      url,
+    );
+    const document = new DOMParser().parseFromString(
+      UserAgentXml,
+      "application/xml",
+    );
+    const xmldoc = new XmlDoc.XMLDocHolder(this, url, document);
+    this.styleByDocURL[url] = style;
+    delete this.fetchers[url];
+    this.resources[url] = xmldoc;
+    return xmldoc;
   }
 
   getTriggersForDoc(xmldoc: XmlDoc.XMLDocHolder): Vtree.Trigger[] {
@@ -3701,13 +4032,51 @@ export class OPSDocStore extends Net.ResourceStore<XmlDoc.XMLDocHolder> {
     );
   }
 
+  /**
+   * Set the stylesheets that apply to the documents of a publication, such as
+   * the resources with `"rel": "stylesheet"` in a publication manifest.
+   * They are applied to the documents at `docURLs` as if `<link
+   * rel="stylesheet">` elements were appended after the author style sheets
+   * of each document, so that they can customize the documents. The styles
+   * of the documents already loaded are recomputed.
+   */
+  async setPublicationStyleSheets(
+    styleSheets: StyleSheetParam[],
+    docURLs: string[],
+  ): Promise<boolean> {
+    this.publicationStyleSheets = styleSheets.map((stylesheet) =>
+      toStyleSource(stylesheet, CssParser.StylesheetFlavor.AUTHOR),
+    );
+    this.publicationStyleSheetDocURLs = new Set(
+      docURLs.map((url) => Base.stripFragment(url)),
+    );
+    const loadedDocURLs = Object.keys(this.docByURL).filter((url) =>
+      this.isPublicationStyleSheetDoc(url),
+    );
+    for (const url of loadedDocURLs) {
+      await this.loadStyleForDoc(this.docByURL[url], url);
+    }
+    return true;
+  }
+
+  /**
+   * Whether the publication style sheets apply to the document at `url`. A
+   * document loaded through a redirect is matched by its requested URL too.
+   */
+  private isPublicationStyleSheetDoc(url: string): boolean {
+    const docURL = Base.stripFragment(url);
+    const requestedURL = this.requestedURLByDocURL[docURL];
+    return (
+      this.publicationStyleSheetDocURLs.has(docURL) ||
+      (!!requestedURL &&
+        this.publicationStyleSheetDocURLs.has(Base.stripFragment(requestedURL)))
+    );
+  }
+
   async parseOPSResource(
     response: Net.FetchResponse,
   ): Promise<XmlDoc.XMLDocHolder | null> {
     const url = response.url;
-
-    // Hack for TOCView.showTOC()
-    const isTocBox = Base.isTocBoxURL(url);
 
     const xmldoc = (await XmlDoc.parseXMLResource(
       response,
@@ -3743,72 +4112,95 @@ export class OPSDocStore extends Net.ResourceStore<XmlDoc.XMLDocHolder> {
       }
     }
     this.triggersByDocURL[url] = triggers;
+    if (!Base.isTocBoxURL(url)) {
+      this.docByURL[url] = xmldoc;
+      if (response.requestedURL && response.requestedURL !== url) {
+        this.requestedURLByDocURL[url] = response.requestedURL;
+      }
+    }
+    await this.loadStyleForDoc(xmldoc, url);
+    return xmldoc;
+  }
+
+  /**
+   * Compute the style of the document from the user agent style sheets, the
+   * author style sheets referenced from the document, the publication style
+   * sheets, and the author and user style sheets given to the store.
+   */
+  private async loadStyleForDoc(
+    xmldoc: XmlDoc.XMLDocHolder,
+    url: string,
+  ): Promise<boolean> {
+    // Hack for TOCView.showTOC()
+    const isTocBox = Base.isTocBoxURL(url);
+
     const sources = [] as StyleSource[];
     sources.push({
-      url: Base.resolveURL("user-agent-base.css", Base.resourceBaseURL),
+      url: `${Base.builtinResourceBaseURL}user-agent-base.css`,
       text: UserAgentBaseCss,
       flavor: CssParser.StylesheetFlavor.USER_AGENT,
-      classes: null,
       media: null,
     });
     sources.push({
-      url: Base.resolveURL("user-agent-page.css", Base.resourceBaseURL),
+      url: `${Base.builtinResourceBaseURL}user-agent-page.css`,
       text: UserAgentPageCss,
       flavor: CssParser.StylesheetFlavor.USER_AGENT,
-      classes: null,
       media: null,
     });
     sources.push({
-      url: Base.resolveURL(
-        "user-agent-counter-styles.css",
-        Base.resourceBaseURL,
-      ),
+      url: `${Base.builtinResourceBaseURL}user-agent-counter-styles.css`,
       text: UserAgentCounterStylesCss,
       flavor: CssParser.StylesheetFlavor.USER_AGENT,
-      classes: null,
       media: null,
     });
     if (isTocBox) {
       sources.push({
-        url: Base.resolveURL("user-agent-toc.css", Base.resourceBaseURL),
+        url: `${Base.builtinResourceBaseURL}user-agent-toc.css`,
         text: UserAgentTocCss,
         flavor: CssParser.StylesheetFlavor.USER_AGENT,
-        classes: null,
         media: null,
       });
     } else {
+      // Author style sheets referenced from the document
+      const docSources = [] as StyleSource[];
+      // URLs of the style sheets linked from the document, including
+      // alternate style sheets
+      const linkedStyleSheetURLs = new Set<string>();
       const elemList = xmldoc.document.querySelectorAll("style, link, meta");
       for (const elem of elemList) {
         const ns = elem.namespaceURI;
         const localName = elem.localName;
         if (ns == Base.NS.XHTML) {
           if (localName == "style") {
-            const classes = elem.getAttribute("class");
             const media = elem.getAttribute("media");
-            const title = elem.getAttribute("title");
-            sources.push({
-              url,
+            docSources.push({
+              url: xmldoc.baseURL,
               text: elem.textContent,
               flavor: CssParser.StylesheetFlavor.AUTHOR,
-              classes: title ? classes : null,
               media,
+              documentURL: url,
             });
           } else if (localName == "link") {
             const href = elem.getAttribute("href");
-            const rel = elem.getAttribute("rel")?.split(/\s+/);
-            const classes = elem.getAttribute("class");
+            // Link types are ASCII case-insensitive
+            const rel = elem
+              .getAttribute("rel")
+              ?.trim()
+              .toLowerCase()
+              .split(/\s+/);
             const media = elem.getAttribute("media");
+            if (href && rel?.includes("stylesheet")) {
+              linkedStyleSheetURLs.add(xmldoc.resolveURL(href));
+            }
             if (
               href &&
               rel?.includes("stylesheet") &&
-              (!rel.includes("alternate") || classes)
+              !rel.includes("alternate")
             ) {
-              const src = Base.resolveURL(href, url);
-              const title = elem.getAttribute("title");
-              sources.push({
+              const src = xmldoc.resolveURL(href);
+              docSources.push({
                 url: src,
                 text: null,
-                classes: title ? classes : null,
                 media,
                 flavor: CssParser.StylesheetFlavor.AUTHOR,
               });
@@ -3817,13 +4209,25 @@ export class OPSDocStore extends Net.ResourceStore<XmlDoc.XMLDocHolder> {
             localName == "meta" &&
             elem.getAttribute("name") == "viewport"
           ) {
-            sources.push({
+            docSources.push({
               url,
               text: this.processViewportMeta(elem),
               flavor: CssParser.StylesheetFlavor.AUTHOR,
-              classes: null,
               media: null,
             });
+          }
+        }
+      }
+      sources.push(...docSources);
+      // Publication style sheets come after the author style sheets of the
+      // document so that they can customize it. A style sheet that the
+      // document itself links (even as an alternate style sheet) is skipped:
+      // the manifest then just lists the resources of the publication, and
+      // the document's link is kept as is.
+      if (this.isPublicationStyleSheetDoc(url)) {
+        for (const styleSheet of this.publicationStyleSheets) {
+          if (!linkedStyleSheetURLs.has(styleSheet.url)) {
+            sources.push(styleSheet);
           }
         }
       }
@@ -3831,19 +4235,42 @@ export class OPSDocStore extends Net.ResourceStore<XmlDoc.XMLDocHolder> {
         sources.push(this.styleSheets[i]);
       }
     }
+    this.styleByDocURL[url] = await this.loadStyle(sources, url);
+    return true;
+  }
+
+  /**
+   * Compute the style from the style sheets. Styles are cached by their
+   * sources.
+   */
+  private async loadStyle(
+    sources: StyleSource[],
+    name: string,
+  ): Promise<Style> {
     let key = "";
     for (let i = 0; i < sources.length; i++) {
       key += sources[i].url;
       key += "^";
-      if (sources[i].text) {
+      // The text of a built-in style sheet is identified by its URL.
+      if (
+        sources[i].text &&
+        !sources[i].url?.startsWith(Base.builtinResourceBaseURL)
+      ) {
         key += sources[i].text;
       }
       key += "^";
+      if (sources[i].media) {
+        key += sources[i].media;
+      }
+      key += "^";
+      if (sources[i].documentURL) {
+        key += sources[i].documentURL;
+      }
+      key += "^";
     }
-    let style = this.styleByKey[key];
+    const style = this.styleByKey[key];
     if (style) {
-      this.styleByDocURL[url] = style;
-      return xmldoc;
+      return style;
     }
     let fetcher = this.styleFetcherByKey[key];
     if (!fetcher) {
@@ -3856,20 +4283,19 @@ export class OPSDocStore extends Net.ResourceStore<XmlDoc.XMLDocHolder> {
               source.text,
               sph,
               source.url,
-              source.classes,
               source.media,
+              source.documentURL ?? null,
             );
           } else {
             await CssParser.parseStylesheetFromURL(
               source.url,
               sph,
-              source.classes,
               source.media,
             );
           }
         }
         const cascade = sph.cascadeParserHandler.finish();
-        style = new Style(
+        const style = new Style(
           this,
           sph.rootScope,
           sph.pageScope,
@@ -3885,12 +4311,11 @@ export class OPSDocStore extends Net.ResourceStore<XmlDoc.XMLDocHolder> {
         this.styleByKey[key] = style;
         delete this.styleFetcherByKey[key];
         return style;
-      }, `FetchStylesheet ${url}`);
+      }, `FetchStylesheet ${name}`);
       this.styleFetcherByKey[key] = fetcher;
       fetcher.start();
     }
-    this.styleByDocURL[url] = await fetcher.get();
-    return xmldoc;
+    return fetcher.get();
   }
 
   processViewportMeta(meta: Element): string {

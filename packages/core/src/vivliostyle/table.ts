@@ -113,6 +113,14 @@ export class TableCellFragment {
     }
     return bp;
   }
+
+  /**
+   * The break position at the end of the cell, for a cell that is complete
+   * in the fragment. (Issue #2325)
+   */
+  findEndBreakPosition(): Layout.BreakPositionAndNodeContext {
+    return this.pseudoColumn.findEndBreakPosition();
+  }
 }
 
 export class TableCaptionView {
@@ -356,6 +364,7 @@ export class TableFormattingContext
   implements Table.TableFormattingContext
 {
   formattingContextType: FormattingContextType = "Table";
+  writingMode: string = "horizontal-tb";
   vertical: boolean = false;
   columnCount: number = -1;
   tableWidth: number = 0;
@@ -663,6 +672,37 @@ export class TableFormattingContext
     return [...this.cellBreakPositions];
   }
 
+  /**
+   * The continuation of the table is laid out with the column widths measured
+   * at its start, which can change when the start is laid out again, e.g.
+   * with the resolved values of target-counter() (Issue #2346).
+   */
+  isSameLayoutAs(other: Vtree.FormattingContext): boolean {
+    if (!(other instanceof TableFormattingContext)) {
+      return true;
+    }
+    const colWidths = this.colWidths;
+    const otherColWidths = other.colWidths;
+    return (
+      !colWidths ||
+      !otherColWidths ||
+      (colWidths.length === otherColWidths.length &&
+        colWidths.every((width, i) => width === otherColWidths[i]))
+    );
+  }
+
+  /**
+   * The break positions of the broken cells, which hold the formatting
+   * contexts of nested tables broken in them (Issue #2313).
+   * @param state A state saved by saveState(); the current state if omitted
+   */
+  getStateChunkPositions(state?: any): Vtree.ChunkPosition[] {
+    const cellBreakPositions =
+      (state as BrokenTableCellPosition[] | undefined) ??
+      this.cellBreakPositions;
+    return cellBreakPositions.map((p) => p.breakChunkPosition);
+  }
+
   override restoreState(state: any) {
     // Create a fresh copy to prevent the saved state from being mutated
     // during subsequent layout attempts (issue #1667).
@@ -704,6 +744,19 @@ export class ElementsOffsetOfTableCell
     });
     return maxOffset;
   }
+}
+
+/**
+ * Whether the repeated header of a table is kept in the view while a fragment
+ * of the table is laid out (see RepetitiveElements#setHeaderInView): in a
+ * non-root multi-column element, whose columns the browser balances (Issue
+ * #2362). Not for a table laid out in a table cell.
+ */
+function isHeaderKeptInView(column: Layout.Column, viewNode: Node): boolean {
+  return (
+    !column.pseudoParent &&
+    !!LayoutHelper.findAncestorNonRootMultiColumn(viewNode)
+  );
 }
 
 function getTableFormattingContext(
@@ -1268,6 +1321,7 @@ export class TableLayoutStrategy extends LayoutUtil.EdgeSkipper {
       if (state.lastAfterNodeContext) {
         this.column.layoutContext.processFragmentedBlockEdge(
           state.lastAfterNodeContext,
+          this.column,
         );
       }
       this.column.pageBreakType = breakAtEdge;
@@ -1447,7 +1501,16 @@ export class TableLayoutStrategy extends LayoutUtil.EdgeSkipper {
         repetitiveElements.isHeaderSourceNode(nodeContext.sourceNode)
       ) {
         this.inHeader = false;
-        nodeContext.viewNode.remove();
+        const keptInView =
+          !repetitiveElements.isSkipHeader &&
+          isHeaderKeptInView(this.column, nodeContext.viewNode) &&
+          RepetitiveElementImpl.keepHeaderInView(
+            this.formattingContext,
+            nodeContext.viewNode as Element,
+          );
+        if (!keptInView) {
+          nodeContext.viewNode.remove();
+        }
       } else {
         Base.setCSSProperty(
           nodeContext.viewNode as Element,
@@ -1607,9 +1670,10 @@ export class TableLayoutProcessor implements LayoutProcessor.LayoutProcessor {
   private getColumnWidths(
     lastRow: Element,
     columnCount: number,
-    vertical: boolean,
+    writingMode: string,
     clientLayout: Vtree.ClientLayout,
   ): number[] {
+    const vertical = writingMode !== "horizontal-tb";
     const doc = lastRow.ownerDocument;
     const dummyRow = doc.createElement("tr");
     const dummyCells: HTMLTableCellElement[] = [];
@@ -1623,7 +1687,7 @@ export class TableLayoutProcessor implements LayoutProcessor.LayoutProcessor {
       const rect = LayoutHelper.getElementClientRectAdjusted(
         clientLayout,
         cell,
-        vertical,
+        writingMode,
       );
       const width = vertical ? rect["height"] : rect["width"];
       // Workaround for issue #958
@@ -1723,7 +1787,7 @@ export class TableLayoutProcessor implements LayoutProcessor.LayoutProcessor {
     const colWidths = (formattingContext.colWidths = this.getColumnWidths(
       lastRow,
       columnCount,
-      vertical,
+      formattingContext.writingMode,
       column.clientLayout,
     ));
 
@@ -1755,8 +1819,9 @@ export class TableLayoutProcessor implements LayoutProcessor.LayoutProcessor {
     const formattingContext = getTableFormattingContext(
       nodeContext.formattingContext,
     );
+    formattingContext.writingMode = nodeContext.writingMode;
     formattingContext.vertical = nodeContext.vertical;
-    formattingContext.initializeRepetitiveElements(nodeContext.vertical);
+    formattingContext.initializeRepetitiveElements(nodeContext.writingMode);
     const tableLayoutOption = getTableLayoutOption(nodeContext.sourceNode);
     clearTableLayoutOptionCache(nodeContext.sourceNode);
     const initialNodeContext = nodeContext.copy();
@@ -1782,11 +1847,11 @@ export class TableLayoutProcessor implements LayoutProcessor.LayoutProcessor {
     const tableBBox = LayoutHelper.getElementClientRectAdjusted(
       column.clientLayout,
       tableElement,
-      column.vertical,
+      column.writingMode,
     );
-    let edge = column.vertical ? tableBBox.left : tableBBox.bottom;
+    let edge = column.getAfterEdge(tableBBox);
     edge +=
-      (column.vertical ? -1 : 1) *
+      column.getBoxDir() *
       BreakPosition.calculateOffset(nodeContext, column.collectElementsOffset())
         .current;
     if (
@@ -1933,7 +1998,7 @@ export class TableLayoutProcessor implements LayoutProcessor.LayoutProcessor {
   }
 
   /** @override */
-  layout(
+  async layout(
     nodeContext: Vtree.NodeContext,
     column: Layout.Column,
     leadingEdge: boolean,
@@ -1965,6 +2030,30 @@ export class TableLayoutProcessor implements LayoutProcessor.LayoutProcessor {
           nodeContext.parent,
           column,
         );
+        if (
+          repetitiveElements &&
+          !repetitiveElements.allowInsertRepeatitiveElements &&
+          nodeContext.sourceNode !== formattingContext.tableSourceNode &&
+          !repetitiveElements.isAfterLastContent(nodeContext) &&
+          isHeaderKeptInView(column, rootViewNode)
+        ) {
+          // The rest of the table, with rows: insert the header at the start
+          // (Issue #2362), or remove it when it is to be skipped in a retry.
+          if (repetitiveElements.isSkipHeader) {
+            repetitiveElements.setHeaderInView(null);
+          } else {
+            await RepetitiveElementImpl.appendHeader(
+              formattingContext,
+              nodeContext,
+              column,
+              true,
+            );
+            return new LayoutRetryer(formattingContext, this).layout(
+              nodeContext,
+              column,
+            );
+          }
+        }
       }
       return new LayoutRetryer(formattingContext, this).layout(
         nodeContext,
@@ -1979,7 +2068,7 @@ export class TableLayoutProcessor implements LayoutProcessor.LayoutProcessor {
     breakOnEdge: string | null,
     overflows: boolean,
     columnBlockSize: number,
-  ): LayoutType.BreakPosition {
+  ): LayoutType.EdgeBreakPosition {
     return new BetweenTableRowBreakPosition(
       position,
       breakOnEdge,
@@ -2049,6 +2138,7 @@ export class TableLayoutProcessor implements LayoutProcessor.LayoutProcessor {
           const cellViewNode = cellNodeContext.viewNode as HTMLTableCellElement;
           cellFragment.column.layoutContext.processFragmentedBlockEdge(
             cellFragment.cellNodeContext,
+            cellFragment.column,
           );
           if (rowIndex < cell.rowIndex + cell.rowSpan - 1) {
             cellViewNode.rowSpan = rowIndex - cell.rowIndex + 1;
@@ -2063,7 +2153,7 @@ export class TableLayoutProcessor implements LayoutProcessor.LayoutProcessor {
           }
         }
         column.clearOverflownViewNodes(nodeContext, false);
-        column.layoutContext.processFragmentedBlockEdge(nodeContext);
+        column.layoutContext.processFragmentedBlockEdge(nodeContext, column);
         adjustRowHeight(nodeContext);
         formattingContext.finishFragment();
         return true;
@@ -2117,15 +2207,15 @@ function adjustCellHeight(
   const cellElementRect = LayoutHelper.getElementClientRectAdjusted(
     column.clientLayout,
     cellElement,
-    vertical,
+    formattingContext.writingMode,
   );
   const padding = column.getComputedPaddingBorder(cellElement);
   if (vertical) {
     const width =
-      cellElementRect.right -
-      column.footnoteEdge -
+      column.getBoxDir() *
+        (column.footnoteEdge - column.getBeforeEdge(cellElementRect)) -
       repetitiveElements.calculateOffset(breakNodeContext) -
-      padding.right;
+      (column.getBoxDir() < 0 ? padding.right : padding.left);
     Base.setCSSProperty(cellContentElement, "max-width", `${width}px`);
   } else {
     const height =
@@ -2441,6 +2531,40 @@ export class LayoutFragmentedTable
   }
 }
 
+/**
+ * Whether the position is after the table: at the end of the table or of an
+ * element that contains it, or in the content that follows it. Positions are
+ * compared in the shadow tree of the table (e.g. included content): a position
+ * in a pseudo-element counts by the element that owns it, and is not after the
+ * table if that element is the table or contains it. A position outside the
+ * shadow tree of the table is not after the table.
+ */
+export function isAfterTable(
+  nodeContext: Vtree.NodeContext,
+  tableNodeContext: Vtree.NodeContext | null,
+  tableSourceNode: Node,
+): boolean {
+  const tableShadow = tableNodeContext?.shadowContext ?? null;
+  const sourceNode = nodeContext.sourceNode;
+  let node = sourceNode;
+  let shadow = nodeContext.shadowContext ?? null;
+  while (shadow && shadow !== tableShadow) {
+    node = shadow.owner;
+    shadow = shadow.parentShadow ?? null;
+  }
+  if (!node || shadow !== tableShadow) {
+    return false;
+  }
+  if (node === sourceNode && node.contains(tableSourceNode)) {
+    return nodeContext.after;
+  }
+  const position = tableSourceNode.compareDocumentPosition(node);
+  return (
+    !!(position & Node.DOCUMENT_POSITION_FOLLOWING) &&
+    !(position & Node.DOCUMENT_POSITION_CONTAINED_BY)
+  );
+}
+
 export class TableRowLayoutConstraint
   extends RepetitiveElementImpl.RepetitiveElementsOwnerLayoutConstraint
   implements Table.TableRowLayoutConstraint
@@ -2600,11 +2724,39 @@ export class TableRowLayoutConstraint
     breakPosition: Vtree.NodeContext | null;
   }[] {
     let rowIndex = Number.MAX_VALUE;
+    let breakRowIndex = -1;
     if (nodeContext && nodeContext.display === "table-row") {
-      rowIndex =
-        formattingContext.findRowIndexBySourceNode(nodeContext.sourceNode) + 1;
+      breakRowIndex = formattingContext.findRowIndexBySourceNode(
+        nodeContext.sourceNode,
+      );
+      rowIndex = breakRowIndex + 1;
     }
     rowIndex = Math.min(formattingContext.cellFragments.length, rowIndex);
+    // The cells in the rows before the row at the break, except those that
+    // span to it, are complete in the fragment: their break positions are at
+    // their ends. Finding breaks inside them by the positions of their lines
+    // would break the text of a cell at the bottom of the first column of a
+    // multi-column element, which continues in the next column. (Issue #2325)
+    // All the cells are complete without a break (null), e.g. at the end of
+    // the pseudo-column of a cell of an outer table, which lays out all the
+    // contents of the cell, where the outer table finds the break later
+    // (Issue #2365), and with a break after the table, e.g. in the content
+    // that follows it, where the table ends in the fragment. (Issue #2368)
+    const breakAfterTable =
+      !nodeContext ||
+      isAfterTable(
+        nodeContext,
+        this.nodeContext,
+        formattingContext.tableSourceNode,
+      );
+    const cellFragmentsAtBreak =
+      breakRowIndex > 0
+        ? new Set(
+            formattingContext
+              .getCellsFallingOnRow(breakRowIndex)
+              .map((cell) => formattingContext.getCellFragmentOfCell(cell)),
+          )
+        : null;
     const cellFragments: {
       fragment: TableCellFragment;
       breakPosition: Vtree.NodeContext | null;
@@ -2617,9 +2769,15 @@ export class TableRowLayoutConstraint
         if (!cellFragment) {
           return;
         }
+        const complete =
+          breakAfterTable ||
+          (i < breakRowIndex && !cellFragmentsAtBreak?.has(cellFragment));
         cellFragments.push({
           fragment: cellFragment,
-          breakPosition: cellFragment.findAcceptableBreakPosition().nodeContext,
+          breakPosition: (complete
+            ? cellFragment.findEndBreakPosition()
+            : cellFragment.findAcceptableBreakPosition()
+          ).nodeContext,
         });
       });
     }

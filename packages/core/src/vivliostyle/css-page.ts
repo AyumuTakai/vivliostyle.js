@@ -22,6 +22,7 @@ import * as Base from "./base";
 import * as Constants from "./constants";
 import * as Css from "./css";
 import * as CssCascade from "./css-cascade";
+import * as CssLogicalUtil from "./css-logical-util";
 import * as CssParser from "./css-parser";
 import * as CssValidator from "./css-validator";
 import * as Exprs from "./exprs";
@@ -36,11 +37,21 @@ import * as Vtree from "./vtree";
 export function resolvePageProgression(
   style: CssCascade.ElementStyle,
 ): Constants.PageProgression {
-  const writingMode = (style["writing-mode"] as CssCascade.CascadeValue)?.value;
+  // Substitution preserves identifier casing; compare the same canonical
+  // keywords used by writing-mode geometry.
+  let writingMode = (style["writing-mode"] as CssCascade.CascadeValue)?.value
+    .toString()
+    .toLowerCase();
+  if (writingMode === "tb" || writingMode === "tb-rl") {
+    writingMode = "vertical-rl";
+  }
   const direction = (style["direction"] as CssCascade.CascadeValue)?.value;
   if (
-    writingMode === Css.ident.vertical_lr ||
-    (writingMode !== Css.ident.vertical_rl && direction !== Css.ident.rtl)
+    writingMode === "vertical-lr" ||
+    writingMode === "sideways-lr" ||
+    (writingMode !== "vertical-rl" &&
+      writingMode !== "sideways-rl" &&
+      direction !== Css.ident.rtl)
   ) {
     return Constants.PageProgression.LTR;
   } else {
@@ -297,6 +308,31 @@ export function resolvePageSizeAndBleed(style: {
     pageSizeAndBleed.cropOffset = cropOffset as Css.Numeric;
   }
   return pageSizeAndBleed;
+}
+
+/**
+ * Value of the `page-orientation` descriptor.
+ * https://drafts.csswg.org/css-page/#page-orientation-prop
+ */
+export type PageOrientation = "upright" | "rotate-left" | "rotate-right";
+
+/**
+ * Resolve the `page-orientation` descriptor from style specified in page
+ * context.
+ */
+export function resolvePageOrientation(style: {
+  [key: string]: CssCascade.CascadeValue;
+}): PageOrientation {
+  const value = style["page-orientation"]?.value;
+  if (value instanceof Css.Ident) {
+    switch (value.name.toLowerCase()) {
+      case "rotate-left":
+        return "rotate-left";
+      case "rotate-right":
+        return "rotate-right";
+    }
+  }
+  return "upright";
 }
 
 export type EvaluatedPageSizeAndBleed = {
@@ -1048,6 +1084,10 @@ export class PageMarginBoxPartition extends PageMaster.Partition<PageMarginBoxPa
 
     // Inherit properties in the page context to the page-margin context
     for (const prop in style) {
+      if (prop === "quotes") {
+        // resolveContent inherits the quote pairs resolved in the page context.
+        continue;
+      }
       const val = style[prop] as CssCascade.CascadeValue;
       const ownVal = ownStyle[prop] as CssCascade.CascadeValue;
       if (
@@ -1091,6 +1131,61 @@ export type PageAreaDimension = {
   marginLeft: Exprs.Val;
   marginRight: Exprs.Val;
 };
+
+/**
+ * Returns an expression for `max(0, value)`.
+ */
+function nonNegative(scope: Exprs.LexicalScope, value: Exprs.Val): Exprs.Val {
+  return new Exprs.Cond(
+    scope,
+    new Exprs.Gt(scope, value, scope.zero),
+    value,
+    scope.zero,
+  );
+}
+
+/**
+ * Returns an expression for `min(0, value)`.
+ */
+function nonPositive(scope: Exprs.LexicalScope, value: Exprs.Val): Exprs.Val {
+  return new Exprs.Cond(
+    scope,
+    new Exprs.Lt(scope, value, scope.zero),
+    value,
+    scope.zero,
+  );
+}
+
+/**
+ * Returns the page area dimension clipped to the page box: negative page
+ * margins are treated as zero and the page area border box is reduced by the
+ * part that extends beyond the page box. The page-margin boxes are laid out in
+ * this dimension, so that those on a side with a non-negative page margin are
+ * placed properly even when another side has a negative page margin.
+ */
+function clipPageAreaDimensionToPageBox(
+  scope: Exprs.LexicalScope,
+  dim: PageAreaDimension,
+): PageAreaDimension {
+  const clip = (
+    extent: Exprs.Val,
+    start: Exprs.Val,
+    end: Exprs.Val,
+  ): Exprs.Val =>
+    Exprs.add(
+      scope,
+      extent,
+      Exprs.add(scope, nonPositive(scope, start), nonPositive(scope, end)),
+    );
+  return {
+    borderBoxWidth: clip(dim.borderBoxWidth, dim.marginLeft, dim.marginRight),
+    borderBoxHeight: clip(dim.borderBoxHeight, dim.marginTop, dim.marginBottom),
+    marginTop: nonNegative(scope, dim.marginTop),
+    marginBottom: nonNegative(scope, dim.marginBottom),
+    marginLeft: nonNegative(scope, dim.marginLeft),
+    marginRight: nonNegative(scope, dim.marginRight),
+  };
+}
 
 export class PageRuleMasterInstance extends PageMaster.PageMasterInstance<PageRuleMaster> {
   readonly pageAreaDimension: PageAreaDimension;
@@ -1139,7 +1234,14 @@ export class PageRuleMasterInstance extends PageMaster.PageMasterInstance<PageRu
         context,
         docElementStyle,
       );
-    const dim = this.pageAreaPartitionInstance.pageAreaDimension;
+    // The page box element and the page-margin boxes use the page area
+    // dimension clipped to the page box, so that negative page margins do not
+    // make the page box element larger than the page. The page area itself
+    // still extends beyond the page box by the negative page margins.
+    const dim = clipPageAreaDimensionToPageBox(
+      this.pageBox.scope,
+      this.pageAreaPartitionInstance.pageAreaDimension,
+    );
     this.pageAreaDimension = dim;
     const style = this.style;
     style["width"] = new Css.Expr(dim.borderBoxWidth);
@@ -1162,14 +1264,7 @@ export class PageRuleMasterInstance extends PageMaster.PageMasterInstance<PageRu
     // Geometry and cascaded style were resolved in the constructor. The child
     // loop reuses the page-area partition built there (pageAreaPartitionInstance).
     cascade.pushRule(this.pageBox.classes, null, this.cascaded);
-    // The constructor's init() copied the unresolved `content` into `style`
-    // before the cascade rule was available. Resolve the generated content now
-    // (it needs the cascade) and refresh the physical style with the result.
-    this.resolveContent(cascade);
-    const content = this.cascaded["content"] as CssCascade.CascadeValue;
-    if (content) {
-      this.style["content"] = content.value;
-    }
+    this.resolveContent(cascade, docElementStyle);
     for (const child of this.pageBox.children) {
       const childInstance =
         child === this.pageBox.pageRulePartition
@@ -2064,14 +2159,20 @@ export class PageAreaPartitionInstance
     style["width"] = parent.contentBoxWidth;
 
     // Use negative margins and transparent borders to improve text selection behavior.
-    style["margin-left"] = new Css.Expr(
-      new Exprs.Negate(scope, parentStyle["left"].toExpr(scope, null)),
+    // A negative page margin is not a valid border width, so it is clamped to
+    // zero and the page area simply extends beyond the page box.
+    const leftWidth = nonNegative(
+      scope,
+      parentStyle["left"].toExpr(scope, null),
     );
-    style["margin-right"] = new Css.Expr(
-      new Exprs.Negate(scope, parentStyle["right"].toExpr(scope, null)),
+    const rightWidth = nonNegative(
+      scope,
+      parentStyle["right"].toExpr(scope, null),
     );
-    style["border-left-width"] = parentStyle["left"];
-    style["border-right-width"] = parentStyle["right"];
+    style["margin-left"] = new Css.Expr(new Exprs.Negate(scope, leftWidth));
+    style["margin-right"] = new Css.Expr(new Exprs.Negate(scope, rightWidth));
+    style["border-left-width"] = new Css.Expr(leftWidth);
+    style["border-right-width"] = new Css.Expr(rightWidth);
     style["border-left-style"] = Css.ident.solid;
     style["border-right-style"] = Css.ident.solid;
     style["border-left-color"] = Css.ident.transparent;
@@ -2087,14 +2188,17 @@ export class PageAreaPartitionInstance
     style["height"] = parent.contentBoxHeight;
 
     // Use negative margins and transparent borders to improve text selection behavior.
-    style["margin-top"] = new Css.Expr(
-      new Exprs.Negate(scope, parentStyle["top"].toExpr(scope, null)),
+    // A negative page margin is not a valid border width, so it is clamped to
+    // zero and the page area simply extends beyond the page box.
+    const topWidth = nonNegative(scope, parentStyle["top"].toExpr(scope, null));
+    const bottomWidth = nonNegative(
+      scope,
+      parentStyle["bottom"].toExpr(scope, null),
     );
-    style["margin-bottom"] = new Css.Expr(
-      new Exprs.Negate(scope, parentStyle["bottom"].toExpr(scope, null)),
-    );
-    style["border-top-width"] = parentStyle["top"];
-    style["border-bottom-width"] = parentStyle["bottom"];
+    style["margin-top"] = new Css.Expr(new Exprs.Negate(scope, topWidth));
+    style["margin-bottom"] = new Css.Expr(new Exprs.Negate(scope, bottomWidth));
+    style["border-top-width"] = new Css.Expr(topWidth);
+    style["border-bottom-width"] = new Css.Expr(bottomWidth);
     style["border-top-style"] = Css.ident.solid;
     style["border-bottom-style"] = Css.ident.solid;
     style["border-top-color"] = Css.ident.transparent;
@@ -2153,7 +2257,11 @@ export class PageMarginBoxPartitionInstance extends PageMaster.PartitionInstance
     Base.setCSSProperty(
       element,
       "flex-flow",
-      this.vertical ? (this.rtl ? "row-reverse" : "row") : "column",
+      this.vertical
+        ? CssLogicalUtil.isInlineReversed(this.writingMode, this.rtl)
+          ? "row-reverse"
+          : "row"
+        : "column",
     );
     const verticalAlign: Css.Val = this.getProp(context, "vertical-align");
     let flexAlign: string | null = null;

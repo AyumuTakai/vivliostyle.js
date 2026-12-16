@@ -69,11 +69,6 @@ export namespace Layout {
      * current position.
      */
     allowLayout(nodeContext: Vtree.NodeContext): boolean;
-    /**
-     * Returns if this constraint allows the node context immediately after a
-     * page-level break has already been satisfied.
-     */
-    allowLayoutAfterPageBreak?(nodeContext: Vtree.NodeContext): boolean;
   }
   /**
    * Represents constraints on laying out fragments
@@ -148,6 +143,11 @@ export namespace Layout {
     readonly breakOnEdge: string | null;
     overflows: boolean;
     readonly computedBlockSize: number;
+    /**
+     * The edge measured when the break position was saved, or NaN (see
+     * EdgeBreakPosition#updateEdge in break-position.ts).
+     */
+    edgeWhenSaved: number;
   }
 
   export interface Column extends Vtree.Container {
@@ -496,6 +496,9 @@ export namespace Layout {
       position: Vtree.NodeContext,
       breakAtEdge: string | null,
       overflows: boolean,
+      breakBeforeText?: boolean,
+      floatsBefore?: Element[] | null,
+      edge?: number,
     ): void;
     /**
      * @param checkPoints array of breaking points for breakable block
@@ -530,6 +533,11 @@ export namespace Layout {
     }>;
     saveDistanceToBlockEndFloats(): void;
     collectElementsOffset(): RepetitiveElement.ElementsOffset[];
+    updateBlockSizeReductionForRepetitiveElements(
+      nodeContext: Vtree.NodeContext,
+      decreaseOnly: boolean,
+    ): void;
+    resetBlockSizeReductionForRepetitiveElements(): void;
   }
 
   export type SinglePageFloatLayoutResult = {
@@ -618,6 +626,11 @@ export namespace Net {
     status: number;
     statusText: string | null;
     url: string;
+    /**
+     * The URL requested by the resource store, which differs from `url` when
+     * the request was redirected.
+     */
+    requestedURL?: string;
     contentType: string | null;
     responseText: string | null;
     responseXML: Document | null;
@@ -817,8 +830,14 @@ export namespace PageFloats {
       condition: PageFloatPlacementCondition,
     ): string | null;
     getMaxReachedAfterEdge(): number;
-    getBlockEndEdgeOfBlockStartFloats(inlinePos?: number): number;
-    getBlockStartEdgeOfBlockEndFloats(inlinePos?: number): number;
+    getBlockEndEdgeOfBlockStartFloats(
+      inlinePos?: number,
+      writingMode?: string,
+    ): number;
+    getBlockStartEdgeOfBlockEndFloats(
+      inlinePos?: number,
+      writingMode?: string,
+    ): number;
     getPageFloatClearEdge(clear: string, column: Layout.Column): number;
     getPageFloatPlacementCondition(
       float: PageFloat,
@@ -916,7 +935,7 @@ export namespace RepetitiveElement {
     getRootNodeContext(
       nodeContext: Vtree.NodeContext,
     ): Vtree.NodeContext | null;
-    initializeRepetitiveElements(vertical: boolean): void;
+    initializeRepetitiveElements(writingMode: boolean | string): void;
   }
 
   export function isInstanceOfRepetitiveElementsOwnerFormattingContext(
@@ -955,6 +974,12 @@ export namespace RepetitiveElement {
       column: Layout.Column,
     ): Promise<boolean>;
     appendFooterToFragment(
+      rootNodeContext: Vtree.ElementNodeContext,
+      firstChild: Node | null,
+      column: Layout.Column,
+    ): Promise<boolean>;
+    setHeaderInView(viewNode: Element | null): void;
+    insertHeaderIntoView(
       rootNodeContext: Vtree.ElementNodeContext,
       firstChild: Node | null,
       column: Layout.Column,
@@ -1122,13 +1147,13 @@ export namespace Vtree {
     /**
      * Apply styles to footnote container.
      * @param target element to apply styles to
-     * @return vertical
+     * @return resolved writing mode
      */
     applyFootnoteStyle(
-      vertical: boolean,
+      inheritedWritingMode: string,
       rtl: boolean,
       target: Element,
-    ): Promise<boolean>;
+    ): Promise<string>;
     /**
      * Peel off innermost first-XXX pseudoelement, create and create view nodes
      * after the end of that pseudoelement.
@@ -1140,7 +1165,10 @@ export namespace Vtree {
     /**
      * Process a block-end edge of a fragmented block.
      */
-    processFragmentedBlockEdge(nodeContext: NodeContext);
+    processFragmentedBlockEdge(
+      nodeContext: NodeContext,
+      column: Layout.Column,
+    ): void;
     convertLengthToPx(
       numeric: Css.Numeric,
       viewNode: Node,
@@ -1176,6 +1204,20 @@ export namespace Vtree {
     getParent(): FormattingContext | null;
     saveState(): any;
     restoreState(state: any);
+    /**
+     * The positions held by the state of this formatting context, e.g. the
+     * break positions of its broken table cells, which can hold the
+     * formatting contexts of nested boxes (Issue #2313).
+     * @param state A state saved by saveState(); the current state if omitted
+     */
+    getStateChunkPositions?(state?: any): ChunkPosition[];
+    /**
+     * Returns if the content after a break in this formatting context is laid
+     * out the same as after the same break in the other one, a formatting
+     * context of the same box in an earlier layout, e.g. a table laid out
+     * with the same column widths (Issue #2346).
+     */
+    isSameLayoutAs?(other: FormattingContext): boolean;
   }
 
   export type NodePositionStep = {
@@ -1239,12 +1281,14 @@ export namespace Vtree {
     originY: number;
     snapWidth: number;
     snapHeight: number;
+    writingMode?: string;
     vertical: boolean; // vertical writing
     rtl: boolean;
     borderBoxSizing: boolean;
   }
 
   export interface Container extends ContainerGeometry {
+    writingMode: string;
     exclusions: GeometryUtil.Shape[] | null;
     innerShape: GeometryUtil.Shape | null;
     computedBlockSize: number;
@@ -1350,6 +1394,11 @@ export namespace Vtree {
     blockBorderSpacing: number;
     flexContainer: boolean;
     whitespace: Whitespace;
+    /**
+     * Resolved white-space-trim keywords for this element, or null when none.
+     * Used to resolve an explicit `inherit` on descendants.
+     */
+    whiteSpaceTrim?: string | null;
     hyphenateCharacter: string | null;
     breakWord: boolean;
     establishesBFC: boolean;
@@ -1359,6 +1408,7 @@ export namespace Vtree {
     viewNode: Element | Text | null;
     clearSpacer: Element | null;
     inheritedProps: { [key: string]: number | string | Css.Val | undefined };
+    writingMode: string;
     vertical: boolean;
     direction: string;
     firstPseudo: FirstPseudo | null;
@@ -1453,8 +1503,10 @@ export namespace XmlDoc {
     readonly store: XMLDocStore | null;
     readonly url: string;
     readonly document: Document;
+    readonly baseURL: string;
 
     doc(): NodeList;
+    resolveURL(relURL: string): string;
     getElementOffset(element: Element): number;
     getNodeOffset(srcNode: Node, offsetInNode: number, after: boolean): number;
     getTotalOffset(): number;

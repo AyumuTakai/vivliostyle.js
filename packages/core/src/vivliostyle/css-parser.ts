@@ -882,6 +882,12 @@ export class Parser {
     public tokenizer: CssTokenizer.Tokenizer,
     public readonly handler: ParserHandler,
     public baseURL: string,
+    /**
+     * URL of the document that the style sheet is embedded in (a style
+     * element or attribute). A fragment-only URL refers to the document
+     * itself, even when the base URL differs (the document has a base element).
+     */
+    public documentURL: string | null = null,
   ) {
     this.exprContext = ExprContext.MEDIA;
   }
@@ -1456,55 +1462,6 @@ export class Parser {
         return [0, token.num];
     }
     return null;
-  }
-
-  makeCondition(
-    classes: string | null,
-    condition: Exprs.Val | null,
-  ): Css.Expr | null {
-    const scope = this.handler.getScope();
-    condition = condition || scope._true;
-    if (classes) {
-      const classList = classes.split(/\s+/);
-      for (const className of classList) {
-        switch (className) {
-          case "vertical":
-            condition = Exprs.and(
-              scope,
-              condition,
-              new Exprs.Not(scope, new Exprs.Named(scope, "pref-horizontal")),
-            );
-            break;
-          case "horizontal":
-            condition = Exprs.and(
-              scope,
-              condition,
-              new Exprs.Named(scope, "pref-horizontal"),
-            );
-            break;
-          case "day":
-            condition = Exprs.and(
-              scope,
-              condition,
-              new Exprs.Not(scope, new Exprs.Named(scope, "pref-night-mode")),
-            );
-            break;
-          case "night":
-            condition = Exprs.and(
-              scope,
-              condition,
-              new Exprs.Named(scope, "pref-night-mode"),
-            );
-            break;
-          default:
-            condition = scope._false;
-        }
-      }
-    }
-    if (condition === scope._true) {
-      return null;
-    }
-    return new Css.Expr(condition);
   }
 
   isInsidePropertyOnlyRule(): boolean {
@@ -2181,7 +2138,16 @@ export class Parser {
           tokenizer.consume();
           continue;
         case Action.VAL_URL:
-          valStack.push(new Css.URL(Base.resolveURL(token.text, this.baseURL)));
+          valStack.push(
+            new Css.URL(
+              Base.resolveURL(
+                token.text,
+                this.documentURL !== null && token.text.startsWith("#")
+                  ? this.documentURL
+                  : this.baseURL,
+              ),
+            ),
+          );
           tokenizer.consume();
           continue;
         case Action.VAL_URANGE:
@@ -3100,8 +3066,8 @@ export function parseStylesheet(
   tokenizer: CssTokenizer.Tokenizer,
   handler: DispatchParserHandler,
   baseURL: string | null,
-  classes: string | null,
   media: string | null,
+  documentURL: string | null = null,
 ): Promise<boolean> {
   // A style sheet given as text alone has no base. resolveURL() reads the
   // empty string as no base.
@@ -3112,21 +3078,27 @@ export function parseStylesheet(
       new CssTokenizer.Tokenizer(expandedText, handler),
       handler,
       base,
-      classes,
       media,
+      documentURL,
     );
   }
-  return parseStylesheetInternal(tokenizer, handler, base, classes, media);
+  return parseStylesheetInternal(tokenizer, handler, base, media, documentURL);
 }
 
 async function parseStylesheetInternal(
   tokenizer: CssTokenizer.Tokenizer,
   handler: DispatchParserHandler,
   baseURL: string,
-  classes: string | null,
   media: string | null,
+  documentURL: string | null,
 ): Promise<boolean> {
-  const parser = new Parser(actionsBase, tokenizer, handler, baseURL);
+  const parser = new Parser(
+    actionsBase,
+    tokenizer,
+    handler,
+    baseURL,
+    documentURL,
+  );
   let condition: Css.Expr | null = null;
   if (media) {
     condition = parseMediaQuery(
@@ -3135,7 +3107,6 @@ async function parseStylesheetInternal(
       baseURL,
     );
   }
-  condition = parser.makeCondition(classes, condition && condition.toExpr());
   if (condition) {
     handler.startMediaRule(condition);
     handler.startRuleBody();
@@ -3151,7 +3122,7 @@ async function parseStylesheetInternal(
         handler.startMediaRule(parser.importCondition);
         handler.startRuleBody();
       }
-      await parseStylesheetFromURL(resolvedURL, handler, null, null);
+      await parseStylesheetFromURL(resolvedURL, handler, null);
       if (parser.importCondition) {
         handler.endRule();
       }
@@ -3177,12 +3148,12 @@ export async function parseStylesheetFromText(
   text: string,
   handler: DispatchParserHandler,
   baseURL: string | null,
-  classes: string | null,
   media: string | null,
+  documentURL: string | null = null,
 ): Promise<boolean> {
   try {
     const tok = new CssTokenizer.Tokenizer(text, handler);
-    return await parseStylesheet(tok, handler, baseURL, classes, media);
+    return await parseStylesheet(tok, handler, baseURL, media, documentURL);
   } catch (err) {
     Logging.logger.warn(err, `Failed to parse stylesheet text: ${text}`);
     return false;
@@ -3192,7 +3163,6 @@ export async function parseStylesheetFromText(
 export async function parseStylesheetFromURL(
   url: string,
   handler: DispatchParserHandler,
-  classes: string | null,
   media: string | null,
 ): Promise<boolean> {
   try {
@@ -3202,7 +3172,6 @@ export async function parseStylesheetFromURL(
         response.responseText,
         handler,
         url,
-        classes,
         media,
       );
       if (!result) {
@@ -3234,8 +3203,15 @@ export function parseStyleAttribute(
   tokenizer: CssTokenizer.Tokenizer,
   handler: ParserHandler,
   baseURL: string,
+  documentURL: string | null = null,
 ): void {
-  const parser = new Parser(actionsStyleAttribute, tokenizer, handler, baseURL);
+  const parser = new Parser(
+    actionsStyleAttribute,
+    tokenizer,
+    handler,
+    baseURL,
+    documentURL,
+  );
   parser.runParser(Number.POSITIVE_INFINITY, false, true, false, false);
 }
 

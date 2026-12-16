@@ -22,7 +22,6 @@ import * as Base from "./base";
 import * as Logging from "./logging";
 import * as TaskUtil from "./task-util";
 import { Net, XmlDoc } from "./types";
-import { UserAgentXml } from "./assets";
 
 /**
  * @enum {string}
@@ -168,7 +167,7 @@ export class ResourceStore<Resource> implements Net.ResourceStore<Resource> {
     return this.fetch(url, opt_required, opt_message).get();
   }
 
-  private async fetchInner(
+  protected async fetchInner(
     url: string,
     opt_required?: boolean,
     opt_message?: string,
@@ -177,15 +176,6 @@ export class ResourceStore<Resource> implements Net.ResourceStore<Resource> {
     const isTocBox = Base.isTocBoxURL(url);
     if (isTocBox) {
       url = Base.stripTocBoxURL(url);
-    }
-    const userAgentXmlUrl = Base.resolveURL(
-      "user-agent.xml",
-      Base.resourceBaseURL,
-    );
-    const isUserAgentXml = !isTocBox && url === userAgentXmlUrl;
-    if (isUserAgentXml) {
-      // Change "user-agent.xml" URL to data URL
-      url = `data:application/xml,${encodeURIComponent(UserAgentXml)}`;
     }
 
     const response = await fetchFromURL(url, this.type);
@@ -203,10 +193,8 @@ export class ResourceStore<Resource> implements Net.ResourceStore<Resource> {
       // Hack for TOCView.showTOC()
       url = Base.toTocBoxURL(url);
       response.url = Base.toTocBoxURL(response.url);
-    } else if (isUserAgentXml) {
-      // Restore "user-agent.xml" URL
-      response.url = url = userAgentXmlUrl;
     }
+    response.requestedURL = url;
     const resource = await this.parser(response, this);
     delete this.fetchers[url];
     this.resources[url] = resource;

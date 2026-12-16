@@ -23,6 +23,8 @@ import * as adapt_exprs from "../../../src/vivliostyle/exprs";
 import { FontMetrics } from "../../../src/vivliostyle/font-metrics";
 import * as adapt_cssparse from "../../../src/vivliostyle/css-parser";
 import * as adapt_csstok from "../../../src/vivliostyle/css-tokenizer";
+import * as CssPage from "../../../src/vivliostyle/css-page";
+import * as Constants from "../../../src/vivliostyle/constants";
 import * as vivliostyle_plugin from "../../../src/vivliostyle/plugin";
 import * as vivliostyle_test_util_mock_plugin from "../../util/mock/vivliostyle/plugin-mock";
 
@@ -1153,7 +1155,7 @@ describe("css-cascade", function () {
       parseCascade.handler = handler;
       handler.owner.startStylesheet(adapt_cssparse.StylesheetFlavor.AUTHOR);
       adapt_cssparse
-        .parseStylesheetFromText(cssText, handler.owner, null, null, null)
+        .parseStylesheetFromText(cssText, handler.owner, null, null)
         .then(function (parsed) {
           expect(parsed).toBe(true);
           callback(handler.finish());
@@ -2391,7 +2393,7 @@ describe("css-cascade", function () {
         var tokenizer = new adapt_csstok.Tokenizer(text, handler.owner);
 
         adapt_cssparse
-          .parseStylesheet(tokenizer, handler.owner, null, null, null)
+          .parseStylesheet(tokenizer, handler.owner, null, null)
           .then(function (result) {
             expect(result).toBe(true);
             fn(handler);
@@ -2459,6 +2461,67 @@ describe("css-cascade", function () {
 
   describe("CascadeInstance", function () {
     describe("attribute selectors", function () {
+      function matchesAttributeName(element, namespace, name) {
+        return new adapt_csscasc.CheckAttributePresentAction(
+          namespace,
+          name,
+        ).matches({ currentElement: element });
+      }
+
+      it("matches unnamespaced HTML attribute names ASCII-case-insensitively", function () {
+        var doc = new DOMParser().parseFromString(
+          "<!DOCTYPE html><div data-state='open'></div>",
+          "text/html",
+        );
+        var element = doc.body.firstElementChild;
+        expect(matchesAttributeName(element, "", "DATA-STATE")).toBe(true);
+        expect(matchesAttributeName(element, null, "DATA-STATE")).toBe(true);
+      });
+
+      it("preserves the case of HTML attribute names set with setAttributeNS", function () {
+        var doc = new DOMParser().parseFromString(
+          "<!DOCTYPE html><div></div>",
+          "text/html",
+        );
+        var element = doc.body.firstElementChild;
+        element.setAttributeNS(null, "DATA-STATE", "open");
+        expect(element.getAttributeNodeNS(null, "DATA-STATE")).not.toBeNull();
+        expect(matchesAttributeName(element, "", "data-state")).toBe(false);
+        expect(matchesAttributeName(element, "", "DATA-STATE")).toBe(false);
+        expect(matchesAttributeName(element, null, "data-state")).toBe(false);
+        expect(matchesAttributeName(element, null, "DATA-STATE")).toBe(false);
+      });
+
+      it("matches SVG attribute names case-sensitively in HTML documents", function () {
+        var doc = new DOMParser().parseFromString(
+          "<!DOCTYPE html><svg viewBox='0 0 10 10'></svg>",
+          "text/html",
+        );
+        var element = doc.body.firstElementChild;
+        expect(matchesAttributeName(element, "", "viewBox")).toBe(true);
+        expect(matchesAttributeName(element, "", "viewbox")).toBe(false);
+        expect(matchesAttributeName(element, null, "viewBox")).toBe(true);
+        expect(matchesAttributeName(element, null, "viewbox")).toBe(false);
+      });
+
+      it("matches namespaced attributes case-sensitively on HTML elements", function () {
+        var doc = new DOMParser().parseFromString(
+          "<!DOCTYPE html><div></div>",
+          "text/html",
+        );
+        var element = doc.body.firstElementChild;
+        var namespace = "urn:test";
+        element.setAttributeNS(namespace, "test:data-Case", "value");
+        expect(matchesAttributeName(element, namespace, "data-Case")).toBe(
+          true,
+        );
+        expect(matchesAttributeName(element, namespace, "data-case")).toBe(
+          false,
+        );
+        expect(matchesAttributeName(element, null, "data-Case")).toBe(true);
+        expect(matchesAttributeName(element, null, "data-case")).toBe(false);
+      });
+
       it("matches XML attribute names case-sensitively", function () {
         var doc = new DOMParser().parseFromString(
           "<root data-Case='value' />",
@@ -3238,6 +3301,80 @@ describe("css-cascade", function () {
       expect(style["--b"].value.toString()).toBe("green");
       expect(style["--a"].value.toString()).toBe("green");
       expect(style.color.value.toString()).toBe("green");
+    });
+
+    it("resolves substituted writing-mode keywords and inherits invalid values", () => {
+      for (const [input, expected] of [
+        ["VERTICAL-LR", "vertical-lr"],
+        ["SIDEWAYS-RL", "sideways-rl"],
+        ["SIDEWAYS-LR", "sideways-lr"],
+        ["10px", "vertical-rl"],
+        ['"vertical-lr"', "vertical-rl"],
+        ["unknown", "vertical-rl"],
+        ["INITIAL", "horizontal-tb"],
+        ["UNSET", "vertical-rl"],
+      ]) {
+        const element = document.createElement("div");
+        const style = {
+          "--wm": createCascadeValue(input),
+          "writing-mode": createCascadeValue("var(--wm)"),
+        };
+        applyVarFilter(style, element);
+        const resolved = adapt_csscasc.resolveWritingMode(
+          style,
+          {},
+          "vertical-rl",
+        );
+        expect(resolved).withContext(input).toBe(expected);
+        expect(() =>
+          adapt_csscasc.getCouplingMap(resolved, false),
+        ).not.toThrow();
+      }
+    });
+
+    it("uses substituted mode casing for page progression independently of direction", () => {
+      for (const [mode, direction, expected] of [
+        ["SIDEWAYS-RL", "ltr", Constants.PageProgression.RTL],
+        ["SIDEWAYS-LR", "rtl", Constants.PageProgression.LTR],
+        ["VERTICAL-LR", "rtl", Constants.PageProgression.LTR],
+      ]) {
+        const style = {
+          "--wm": createCascadeValue(mode),
+          "writing-mode": createCascadeValue("var(--wm)"),
+          direction: createCascadeValue(direction),
+        };
+        applyVarFilter(style, document.createElement("div"));
+        expect(CssPage.resolvePageProgression(style))
+          .withContext(`${mode}, ${direction}`)
+          .toBe(expected);
+      }
+    });
+
+    it("unsets all longhands when a var-substituted shorthand is invalid", function () {
+      var element = document.createElement("div");
+      var validatorSet = adapt_cssvalid.baseValidatorSet();
+      var style = {
+        "--ws": new adapt_csscasc.CascadeValue(parseValue("bogus"), 1),
+        "white-space-trim": new adapt_csscasc.CascadeValue(
+          parseValue("discard-before"),
+          1,
+        ),
+        "white-space": new adapt_csscasc.CascadeValue(
+          parseValue("var(--ws)"),
+          2,
+        ),
+      };
+
+      applyVarFilter(style, element, null, validatorSet);
+
+      expect(style["white-space"]).toBeUndefined();
+      for (const name of [
+        "white-space-collapse",
+        "text-wrap-mode",
+        "white-space-trim",
+      ]) {
+        expect(style[name].value).withContext(name).toBe(adapt_css.ident.unset);
+      }
     });
 
     it("treats unresolved var() in ordinary properties as unset", function () {
@@ -4268,7 +4405,11 @@ describe("css-cascade", function () {
         }
         expect(inherited("5ch")).toBeCloseTo(nativeLength("5ch", 16), 3);
         expect(inherited("5ic")).toBe(80);
-        expect(inherited("2.5ex")).toBeCloseTo(nativeLength("2.5ex", 16), 3);
+        // WebKit snaps computed lengths to its 1/64px layout unit, both the
+        // `ex` size this engine measures and the native `2.5ex`.
+        expect(
+          Math.abs(inherited("2.5ex") - nativeLength("2.5ex", 16)),
+        ).toBeLessThanOrEqual(1 / 64);
       });
 
       it("resolves a line height in an internal viewport unit", function () {
@@ -5598,6 +5739,56 @@ describe("css-cascade", function () {
         );
         expect(resolved.num).toBe(900);
       });
+    });
+  });
+
+  describe("style sheet in a document with a base element", function () {
+    it("resolves URLs against the base URL, and fragment-only URLs against the document URL", function (done) {
+      var scope = new adapt_exprs.LexicalScope(null);
+      var handler = cascadeParserHandler(
+        scope,
+        adapt_cssvalid.baseValidatorSet(),
+      );
+      var values = {};
+      spyOn(handler, "property").and.callFake(function (name, value) {
+        values[name] = value;
+      });
+      handler.owner.startStylesheet(adapt_cssparse.StylesheetFlavor.AUTHOR);
+      adapt_cssparse
+        .parseStylesheetFromText(
+          "p { background-image: url(a.png); mask-image: url(#mask); }",
+          handler.owner,
+          "http://example.com/book/assets/",
+          null,
+          "http://example.com/book/index.html",
+        )
+        .then(function () {
+          expect(values["background-image"].url).toBe(
+            "http://example.com/book/assets/a.png",
+          );
+          expect(values["mask-image"].url).toBe(
+            "http://example.com/book/index.html#mask",
+          );
+          done();
+        });
+    });
+  });
+
+  describe("parseStyleAttribute", function () {
+    it("resolves URLs against the base URL, and fragment-only URLs against the document URL", function () {
+      var style = adapt_csscasc.parseStyleAttribute(
+        new adapt_exprs.LexicalScope(null),
+        adapt_cssvalid.baseValidatorSet(),
+        "http://example.com/book/assets/",
+        "background-image: url(a.png); mask-image: url(#mask)",
+        "http://example.com/book/index.html",
+      );
+      expect(style["background-image"].value.url).toBe(
+        "http://example.com/book/assets/a.png",
+      );
+      expect(style["mask-image"].value.url).toBe(
+        "http://example.com/book/index.html#mask",
+      );
     });
   });
 });

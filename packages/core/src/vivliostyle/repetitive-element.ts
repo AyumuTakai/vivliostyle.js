@@ -19,6 +19,7 @@
  * by repeat-on-break property.
  */
 import * as Asserts from "./asserts";
+import * as Base from "./base";
 import * as LayoutHelper from "./layout-helper";
 import * as LayoutProcessor from "./layout-processor";
 import * as LayoutRetryers from "./layout-retryers";
@@ -81,7 +82,7 @@ export class RepetitiveElementsOwnerFormattingContext
     return null;
   }
 
-  initializeRepetitiveElements(vertical: boolean) {
+  initializeRepetitiveElements(writingMode: boolean | string) {
     if (this.repetitiveElements) {
       return;
     }
@@ -94,7 +95,7 @@ export class RepetitiveElementsOwnerFormattingContext
     });
     if (!found) {
       this.repetitiveElements = new RepetitiveElements(
-        vertical,
+        writingMode,
         this.rootSourceNode,
       );
       Shared.repetitiveElementsCache.push({
@@ -122,6 +123,9 @@ export class RepetitiveElements
   private footerNodePosition: Vtree.NodePosition | null = null;
   private headerHeight: number = 0;
   private footerHeight: number = 0;
+  // The header kept in the view while the fragment is laid out (see
+  // setHeaderInView)
+  private headerViewInFragment: Element | null = null;
   isSkipHeader: boolean = false;
   isSkipFooter: boolean = false;
   enableSkippingFooter: boolean = true;
@@ -140,7 +144,7 @@ export class RepetitiveElements
   allowInsertRepeatitiveElements: boolean = false;
 
   constructor(
-    private readonly vertical: boolean,
+    private readonly writingMode: boolean | string,
     public ownerSourceNode: Element,
   ) {}
 
@@ -173,7 +177,7 @@ export class RepetitiveElements
       this.headerHeight = LayoutHelper.getElementHeight(
         this.headerViewNode,
         column,
-        this.vertical,
+        this.writingMode,
       );
       this.headerViewNode = null;
     }
@@ -181,7 +185,7 @@ export class RepetitiveElements
       this.footerHeight = LayoutHelper.getElementHeight(
         this.footerViewNode,
         column,
-        this.vertical,
+        this.writingMode,
       );
       this.footerViewNode = null;
     }
@@ -191,6 +195,59 @@ export class RepetitiveElements
     this.isSkipHeader = this.isSkipFooter = false;
     this.enableSkippingFooter = true;
     this.enableSkippingHeader = true;
+    this.headerViewInFragment = null;
+  }
+
+  /**
+   * Keep the header in the view while the fragment is laid out, instead of
+   * inserting it when the fragment ends. In a non-root multi-column element
+   * the browser balances the columns, so the header inserted at the end does
+   * not move the content after it by its height, as the offset assumes
+   * (Issue #2362). The header in the view is not in the offset, and it is not
+   * inserted again when the fragment ends.
+   * @param viewNode The header, or null to remove the header from the view
+   */
+  setHeaderInView(viewNode: Element | null) {
+    if (!viewNode) {
+      this.headerViewInFragment?.remove();
+    }
+    this.headerViewInFragment = viewNode;
+  }
+
+  private isHeaderInView(): boolean {
+    // The header is gone when the layout is retried from a position before it.
+    return !!this.headerViewInFragment?.isConnected;
+  }
+
+  /**
+   * Insert the header into the view at the start of the fragment and keep it
+   * there while the fragment is laid out (see setHeaderInView).
+   */
+  async insertHeaderIntoView(
+    rootNodeContext: Vtree.ElementNodeContext,
+    firstChild: Node | null,
+    column: LayoutType.Column,
+  ): Promise<boolean> {
+    if (
+      !this.headerNodePosition ||
+      this.isSkipHeader ||
+      this.isHeaderInView()
+    ) {
+      return true;
+    }
+    const rootViewNode = rootNodeContext.viewNode;
+    await this.appendElementToFragment(
+      this.headerNodePosition,
+      rootNodeContext,
+      firstChild,
+      column,
+    );
+    const header = firstChild
+      ? firstChild.previousSibling
+      : rootViewNode.lastChild;
+    this.headerViewInFragment =
+      header?.nodeType === 1 ? (header as Element) : null;
+    return true;
   }
 
   async appendHeaderToFragment(
@@ -198,7 +255,11 @@ export class RepetitiveElements
     firstChild: Node | null,
     column: LayoutType.Column,
   ): Promise<boolean> {
-    if (!this.headerNodePosition || this.isSkipHeader) {
+    if (
+      !this.headerNodePosition ||
+      this.isSkipHeader ||
+      this.isHeaderInView()
+    ) {
       return true;
     }
     return this.appendElementToFragment(
@@ -279,7 +340,7 @@ export class RepetitiveElements
     ) {
       offset += this.footerHeight;
     }
-    if (!this.isSkipHeader) {
+    if (!this.isSkipHeader && !this.isHeaderInView()) {
       offset += this.headerHeight;
     }
     return offset;
@@ -298,7 +359,7 @@ export class RepetitiveElements
     ) {
       offset += this.footerHeight;
     }
-    if (!this.enableSkippingHeader) {
+    if (!this.enableSkippingHeader && !this.isHeaderInView()) {
       offset += this.headerHeight;
     }
     return offset;
@@ -1025,10 +1086,42 @@ function findHeaderInsertionPoint(
   return insertionPoint;
 }
 
+/**
+ * Keep the header of a table in the view while the fragment is laid out (see
+ * RepetitiveElements#setHeaderInView), as the copy of the header inserted
+ * into the fragment would be: displayed as a row group, so that the browser
+ * does not repeat it in each column when printing (Issue #2362), and marked
+ * as special, so that its text is taken once for target-text() (Issue #2311).
+ * Returns false, keeping nothing, when the header is not where the copy would
+ * be inserted.
+ */
+export function keepHeaderInView(
+  formattingContext: RepetitiveElement.RepetitiveElementsOwnerFormattingContext,
+  header: Element,
+): boolean {
+  const repetitiveElements = formattingContext.getRepetitiveElements();
+  const parent = header.parentElement;
+  if (!repetitiveElements || !parent) {
+    return false;
+  }
+  let node = findHeaderInsertionPoint(formattingContext, parent);
+  while (node && node !== header && VtreeImpl.canIgnore(node)) {
+    node = node.nextSibling;
+  }
+  if (node !== header) {
+    return false;
+  }
+  Base.setCSSProperty(header, "display", "table-row-group");
+  header.setAttribute(LayoutHelper.SPECIAL_ATTR, "1");
+  repetitiveElements.setHeaderInView(header);
+  return true;
+}
+
 export async function appendHeader(
   formattingContext: RepetitiveElement.RepetitiveElementsOwnerFormattingContext,
   nodeContext: Vtree.NodeContext,
   column: LayoutType.Column,
+  intoView?: boolean,
 ): Promise<boolean> {
   const repetitiveElements = formattingContext.getRepetitiveElements();
   if (repetitiveElements) {
@@ -1040,11 +1133,17 @@ export async function appendHeader(
         formattingContext,
         rootElementContext.viewNode,
       );
-      return repetitiveElements.appendHeaderToFragment(
-        rootElementContext,
-        firstChild,
-        column,
-      );
+      return intoView
+        ? repetitiveElements.insertHeaderIntoView(
+            rootElementContext,
+            firstChild,
+            column,
+          )
+        : repetitiveElements.appendHeaderToFragment(
+            rootElementContext,
+            firstChild,
+            column,
+          );
     }
   }
   return true;

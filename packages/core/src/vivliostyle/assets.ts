@@ -131,9 +131,13 @@ export const VivliostyleViewportCss = `
     transform: scale(calc(var(--viv-outputScale,1) * var(--viv-devicePixelRatio,1) / var(--viv-outputPixelRatio,1)));
   }
   /* Workaround for Chromium's default border etc. widths not zoomed but scaled down */
-  [data-vivliostyle-spread-container] :where([style*=border],[style*=outline],[style*=rule]) {
+  [data-vivliostyle-spread-container] :where([data-viv-style~="border"]) {
     border-width: medium;
+  }
+  [data-vivliostyle-spread-container] :where([data-viv-style~="outline"]) {
     outline-width: medium;
+  }
+  [data-vivliostyle-spread-container] :where([data-viv-style~="rule"]) {
     column-rule-width: medium;
   }
   [data-vivliostyle-spread-container] ::-webkit-scrollbar {
@@ -182,10 +186,12 @@ export const VivliostyleViewportCss = `
     display: none;
   }
 
+  /* height: auto keeps the pages from overflowing their containers, which
+     breaks named pages (each page's size and orientation) in Firefox */
   [data-vivliostyle-outer-zoom-box],
   [data-vivliostyle-spread-container] {
     width: 100% !important;
-    height: 100% !important;
+    height: auto !important;
   }
 
   [data-vivliostyle-spread-container] {
@@ -208,7 +214,6 @@ export const VivliostyleViewportCss = `
 
   [data-vivliostyle-spread-container] [data-vivliostyle-page-container] {
     display: block !important;
-    max-height: 100vh;
   }
 
   [data-vivliostyle-spread-container] [data-vivliostyle-page-container]:not(:last-child) {
@@ -358,10 +363,16 @@ text-transform = capitalize | uppercase | lowercase | none;
 top = APLENGTH;
 vertical-align = baseline | sub | super | top | text-top | middle | bottom | text-bottom | PLENGTH;
 visibility = visible | hidden | collapse;
-white-space = normal | pre | nowrap | pre-wrap | pre-line | break-spaces;
+text-wrap-mode = wrap | nowrap;
+white-space-collapse = collapse | discard | preserve | preserve-breaks | preserve-spaces | break-spaces;
+white-space-trim = none | [ discard-before || discard-after || discard-inner ];
 widows = POS_INT;
 width = PAPLENGTH | MIN_MAX_FIT_CONTENT;
 word-spacing = normal | LENGTH_OR_NUM;
+/* avoid-flex and flex, which are not polyfilled, are valid only if the browser
+   supports them (see ViewFactory.applyWrapBeforeAfter()) */
+wrap-after = auto | avoid | avoid-line | line;
+wrap-before = auto | avoid | avoid-line | line;
 z-index = auto | INT;
 
 [epub,moz,webkit]hyphens = auto | manual | none;
@@ -516,6 +527,7 @@ marks = none | [ crop || cross ];
 size = POS_LENGTH{1,2} | auto | [ PAGE_SIZE || [ portrait | landscape ] ];
 crop-offset = auto | LENGTH;
 crop-marks-line-color = auto | COLOR;
+page-orientation = upright | rotate-left | rotate-right;
 
 /* CSS Page Floats */
 clear = none | left | right | top | bottom | inline-start | inline-end | block-start | block-end | inside | outside | both | all | same | column | region | page;
@@ -537,7 +549,7 @@ overflow-wrap = normal | break-word | anywhere;
 [moz]text-align-last = auto | start | end | left | right | center | justify | inside | outside;
 text-justify = auto | none | inter-word | inter-character;
 word-break = normal | keep-all | break-all | break-word;
-text-spacing-trim = auto | normal | space-all | trim-both | trim-auto |
+text-spacing-trim = auto | normal | space-all | trim-both | trim-all | trim-auto |
     [[ trim-start | space-start | space-first ] ||
      [ trim-end | space-end | allow-end ] ||
      [ trim-adjacent | space-adjacent ]];
@@ -570,7 +582,7 @@ text-overflow = [clip | ellipsis | STRING]{1,2};
 text-combine-upright = none | all; /* relaxed */
 [epub,webkit]text-orientation = mixed | upright | sideways-right | sideways-left | sideways | use-glyph-orientation /* the following values are kept for backward-compatibility */ | vertical-right | rotate-right | rotate-left | rotate-normal | auto;
 unicode-bidi = normal | embed | isolate | bidi-override | isolate-override | plaintext;
-[epub,webkit]writing-mode = horizontal-tb | vertical-rl | lr-tb | rl-tb | tb-rl | lr | rl | tb;
+[epub,webkit]writing-mode = horizontal-tb | vertical-rl | vertical-lr | sideways-rl | sideways-lr | lr-tb | rl-tb | tb-rl | lr | rl | tb;
 
 /* CSS Flex box */
 FLEX_BASIS = content | PAPLENGTH;
@@ -655,6 +667,11 @@ string-set = COMMA( SPACE( IDENT CONTENT_LIST )+ | none );
 footnote-display = block | inline | compact;
 footnote-policy = auto | line;
 
+/* CSS Generated Content: Bookmarks */
+bookmark-level = none | POS_INT;
+bookmark-label = CONTENT_LIST;
+bookmark-state = open | closed;
+
 /* CSS Repeated Headers and Footers */
 [viv]repeat-on-break = auto | none | header | footer;
 
@@ -737,6 +754,11 @@ text-autospace: normal;
 text-emphasis-color: currentColor;
 text-emphasis-style: none;
 text-spacing-trim: normal;
+text-wrap-mode: wrap;
+white-space-collapse: collapse;
+white-space-trim: none;
+wrap-after: auto;
+wrap-before: auto;
 text-stroke-color: currentColor;
 text-stroke-width: 0;
 marker-start: none;
@@ -797,6 +819,7 @@ marker = INSETS marker-start marker-mid marker-end;
 [webkit]text-stroke = text-stroke-width text-stroke-color;
 text-decoration = text-decoration-line text-decoration-color text-decoration-style text-decoration-thickness;
 text-spacing = TEXT_SPACING text-autospace text-spacing-trim;
+white-space = WHITESPACE white-space-collapse text-wrap-mode white-space-trim;
 
 /* css-logical */
 margin-block = INSETS margin-block-start margin-block-end;
@@ -858,20 +881,7 @@ word-wrap = overflow-wrap;
 export const UserAgentXml = `
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:s="http://www.pyroxy.com/ns/shadow">
-<head>
-<style><![CDATA[
-
-.-vivliostyle-footnote-content {
-  float: footnote;
-  --viv-semantic-footnote-content: 1;
-}
-
-.-vivliostyle-table-cell-container {
-  display: block;
-}
-
-]]></style>
-</head>
+<head></head>
 <body>
 
 <s:template id="footnote"><s:content/><s:include class="-vivliostyle-footnote-content"/></s:template>
@@ -881,13 +891,25 @@ export const UserAgentXml = `
 </body>
 </html>`;
 
+/**
+ * The style sheet for the templates in user-agent.xml. It is the only style
+ * sheet applied to user-agent.xml.
+ */
+export const UserAgentXmlCss = `
+.-vivliostyle-footnote-content {
+  float: footnote;
+  --viv-semantic-footnote-content: 1;
+}
+
+.-vivliostyle-table-cell-container {
+  display: block;
+}
+`;
+
 /** user-agent-page.css */
 export const UserAgentPageCss = `
 @namespace "http://www.w3.org/1999/xhtml";
 
-:root {
-  hyphens: -epubx-expr(pref-hyphenate? "auto": "manual");
-}
 :root[data-vivliostyle-epub-spine-properties~="page-spread-left"] {
   break-before: left;
 }
@@ -1367,6 +1389,8 @@ m|math[display="block"] {
   font-size: 0.75em;
   vertical-align: super;
   line-height: 0;
+  white-space-trim: discard-before;
+  wrap-before: avoid-line;
 }
 
 /* EPUB/DPUB footnotes */
@@ -1377,6 +1401,15 @@ a[role="doc-noteref"]:not(sup > *, :has(> sup)) {
   font-size: 0.75em;
   vertical-align: super;
   line-height: 0;
+}
+
+/* All noterefs, including those in or around <sup>: the white space before
+   the <sup> is discarded, and the <sup> does not start a line. */
+a[epub|type="noteref"],
+a[epub\:type="noteref"],
+a[role="doc-noteref"] {
+  white-space-trim: discard-before;
+  wrap-before: avoid-line;
 }
 
 a[epub|type="noteref"][data-vivliostyle-footnote-first-ref],
@@ -1507,14 +1540,14 @@ export const VivliostylePolyfillCss = `
   border-start-end-radius: 0 !important;
   border-end-end-radius: 0 !important;
 }
-[data-viv-box-break~="block-start"]:not([data-viv-box-break~="clone"]):not(table[style*="border-collapse: collapse"]:has(>thead)) {
+[data-viv-box-break~="block-start"]:not([data-viv-box-break~="clone"]):not(table[data-viv-style~="border-collapse:collapse"]:has(>thead)) {
   margin-block-start: 0 !important;
   padding-block-start: 0 !important;
   border-block-start-width: 0 !important;
   border-start-start-radius: 0 !important;
   border-start-end-radius: 0 !important;
 }
-[data-viv-box-break~="block-end"]:not([data-viv-box-break~="clone"]):not(table[style*="border-collapse: collapse"]:has(>tfoot)) {
+[data-viv-box-break~="block-end"]:not([data-viv-box-break~="clone"]):not(table[data-viv-style~="border-collapse:collapse"]:has(>tfoot)) {
   margin-block-end: 0 !important;
   padding-block-end: 0 !important;
   border-block-end-width: 0 !important;
@@ -1523,7 +1556,7 @@ export const VivliostylePolyfillCss = `
 }
 /* Preserve internal leading compensation while discarding author margins. */
 [data-viv-margin-discard~="block-start"][data-viv-emphasis-adjust~="block-start"],
-[data-viv-box-break~="block-start"]:not([data-viv-box-break~="clone"]):not(table[style*="border-collapse: collapse"]:has(>thead))[data-viv-emphasis-adjust~="block-start"] {
+[data-viv-box-break~="block-start"]:not([data-viv-box-break~="clone"]):not(table[data-viv-style~="border-collapse:collapse"]:has(>thead))[data-viv-emphasis-adjust~="block-start"] {
   margin-block-start: var(--viv-emphasis-start) !important;
 }
 [data-viv-box-break~="block-start"][data-viv-box-break~="text-start"] {
@@ -1547,6 +1580,10 @@ span.viv-anonymous-block {
   text-spacing-trim: space-all;
   text-autospace: no-autospace;
 }
+[data-vivliostyle-page-container] svg {
+  text-spacing-trim: initial;
+  text-autospace: initial;
+}
 /* see #2034 */
 @font-face {
   font-family: "-viv-ts-sp";
@@ -1556,12 +1593,39 @@ viv-ts-open.viv-ts-auto > viv-ts-inner,
 viv-ts-open.viv-ts-trim > viv-ts-inner {
   margin-inline-start: -0.5em;
 }
-viv-ts-close.viv-ts-auto > viv-ts-inner,
-viv-ts-close.viv-ts-trim > viv-ts-inner {
-  letter-spacing: -0.5em;
+/* see TextSpacingPolyfill.processTextSpacing() */
+viv-ts-close:is(.viv-ts-trim, .viv-ts-auto, .viv-hang-end, .viv-hang-last)
+  > viv-ts-inner {
+  position: relative;
+  inset-inline-start: var(--viv-ts-shift);
+  margin-inline-start: calc(-1 * var(--viv-ts-shift));
 }
-viv-ts-close.viv-hang-end > viv-ts-inner {
-  letter-spacing: -1em;
+viv-ts-close:is(.viv-ts-trim, .viv-ts-auto, .viv-hang-hw) {
+  --viv-ts-shift: 0.5em;
+}
+/* The advance of the punctuation, if measured (Issue #2249) */
+viv-ts-close.viv-hang-end:not(.viv-hang-hw) {
+  --viv-ts-shift: var(--viv-ts-advance, 1em);
+}
+/* The punctuation reduced by a fixed amount, measured as full-width, is not
+   trimmed again by the native text-spacing-trim */
+viv-ts-open:is(.viv-ts-trim, .viv-ts-auto) > viv-ts-inner,
+viv-ts-close:is(.viv-ts-trim, .viv-ts-auto, .viv-hang-end:not(.viv-hang-hw))
+  > viv-ts-inner,
+viv-ts-middle.viv-ts-trim > viv-ts-inner {
+  text-spacing-trim: space-all;
+}
+/* The fullwidth middle dot punctuation set half-width by trim-all is
+   centered in the half-width advance, including the fullwidth dot
+   punctuation in Traditional Chinese that may hang */
+viv-ts-middle.viv-ts-trim > viv-ts-inner {
+  position: relative;
+  inset-inline-start: 0.25em;
+  margin-inline-start: -0.5em;
+}
+viv-ts-close[data-viv-ts-middle]:is(.viv-ts-trim, .viv-ts-auto)
+  > viv-ts-inner {
+  inset-inline-start: 0.25em;
 }
 viv-ts-open.viv-ts-auto::before,
 viv-ts-close.viv-ts-auto::after,
@@ -1575,46 +1639,21 @@ viv-ts-close.viv-hang-end::after {
   visibility: hidden;
 }
 viv-ts-close.viv-hang-end:not(.viv-hang-hw)::after {
-  /* 0.5em space + 0.5em = 1em */
-  letter-spacing: 0.5em;
+  /* 0.5em space + the rest = the advance of the punctuation */
+  letter-spacing: calc(var(--viv-ts-advance, 1em) - 0.5em);
 }
-viv-ts-close.viv-hang-hw > viv-ts-inner {
-  letter-spacing: -0.5em;
-}
-/* see #2206 */
-viv-ts-close.viv-hang-last > viv-ts-inner {
-  display: inline-block;
-  line-height: 1;
-  inline-size: 0;
-  text-indent: 0;
-  text-align: start;
-  text-align-last: start;
+/* With trim-all, the hanging punctuation is half-width where it does not
+   hang: 0.5em space */
+viv-ts-close[data-viv-ts-trim-all].viv-hang-end:not(.viv-hang-hw)::after {
   letter-spacing: normal;
 }
-viv-ts-close.viv-hang-last.viv-hang-ltr {
-  direction: ltr;
-  white-space: nowrap;
-}
-viv-ts-close.viv-hang-last.viv-hang-rtl {
-  direction: rtl;
-  white-space: nowrap;
-}
-viv-ts-close.viv-hang-last.viv-hang-ltr::before,
-viv-ts-close.viv-hang-last.viv-hang-ltr::after {
-  content: "\\200E";
-}
-viv-ts-close.viv-hang-last.viv-hang-rtl::before,
-viv-ts-close.viv-hang-last.viv-hang-rtl::after {
-  content: "\\200F";
+viv-ts-close[data-viv-ts-trim-all][data-viv-ts-middle].viv-hang-end:not(.viv-hang-hw)
+  > viv-ts-inner {
+  /* centered in the half-width advance where it does not hang */
+  inset-inline-start: 0.75em;
 }
 viv-ts-open.viv-hang-first > viv-ts-inner {
-  display: inline-block;
-  line-height: 1;
-  inline-size: 1em;
-  text-indent: 0;
-  text-align: end;
-  text-align-last: end;
-  margin-inline-start: -1em;
+  margin-inline-start: calc(-1 * var(--viv-ts-shift));
 }
 viv-ts-thin-sp::after {
   content: " ";
@@ -1626,7 +1665,13 @@ viv-ts-thin-sp::after {
   text-orientation: mixed;
   visibility: hidden;
 }
-[style*=text-decoration] :is(viv-ts-thin-sp, viv-ts-close.viv-ts-auto)::after {
+/* Stops the native spacing and the ruby annotation overhang without spacing
+   (see TextSpacingPolyfill.processTextSpacing()) */
+viv-ts-thin-sp.viv-ts-zero::after {
+  /* Not zero, since WebKit lets the annotation overhang a zero-width space */
+  letter-spacing: -0.4995em;
+}
+[data-viv-style~="text-decoration"] :is(viv-ts-thin-sp, viv-ts-close.viv-ts-auto)::after {
   visibility: visible;
 }
 
@@ -1644,8 +1689,24 @@ span[data-viv-leader] {
   text-align-last: auto !important;
 }
 
+/* wrap-before/wrap-after (see ViewFactory.applyWrapBeforeAfter()) */
+[data-viv-wrap-before="avoid"]::before,
+[data-viv-wrap-after="avoid"]:not([data-viv-box-break~="inline-end"])::after {
+  /* U+2060 WORD JOINER */
+  content: "\\2060";
+  letter-spacing: normal;
+  word-spacing: normal;
+}
+/* An empty block forces a line break, but makes no empty line at the start
+   of a line, e.g., after another forced line break */
+[data-viv-wrap-before="line"]::before,
+[data-viv-wrap-after="line"]:not([data-viv-box-break~="inline-end"])::after {
+  content: "";
+  display: block;
+}
+
 /* ::marker */
-[style*="--viv-marker-content"]::marker {
+[data-viv-style~="--viv-marker-content"]::marker {
   content: var(--viv-marker-content);
   unicode-bidi: isolate;
   font-variant-numeric: tabular-nums;
@@ -1660,64 +1721,64 @@ span[data-viv-leader] {
   white-space: pre;
   text-transform: none;
 }
-[style*="--viv-footnote-white-space"] {
+[data-viv-style~="--viv-footnote-white-space"] {
   white-space: var(--viv-footnote-white-space);
 }
-[style*="--viv-marker-color"]::marker {
+[data-viv-style~="--viv-marker-color"]::marker {
   color: var(--viv-marker-color);
 }
-[style*="--viv-marker-font-size"]::marker {
+[data-viv-style~="--viv-marker-font-size"]::marker {
   font-size: var(--viv-marker-font-size);
 }
-[style*="--viv-marker-font-family"]::marker {
+[data-viv-style~="--viv-marker-font-family"]::marker {
   font-family: var(--viv-marker-font-family);
 }
-[style*="--viv-marker-font-style"]::marker {
+[data-viv-style~="--viv-marker-font-style"]::marker {
   font-style: var(--viv-marker-font-style);
 }
-[style*="--viv-marker-font-weight"]::marker {
+[data-viv-style~="--viv-marker-font-weight"]::marker {
   font-weight: var(--viv-marker-font-weight);
 }
-[style*="--viv-marker-font-variant"]::marker {
+[data-viv-style~="--viv-marker-font-variant"]::marker {
   font-variant: var(--viv-marker-font-variant);
 }
-[style*="--viv-marker-unicode-bidi"]::marker {
+[data-viv-style~="--viv-marker-unicode-bidi"]::marker {
   unicode-bidi: var(--viv-marker-unicode-bidi);
 }
-[style*="--viv-marker-direction"]::marker {
+[data-viv-style~="--viv-marker-direction"]::marker {
   direction: var(--viv-marker-direction);
 }
-[style*="--viv-marker-white-space"]::marker {
+[data-viv-style~="--viv-marker-white-space"]::marker {
   white-space: var(--viv-marker-white-space);
 }
-[style*="--viv-marker-text-transform"]::marker {
+[data-viv-style~="--viv-marker-text-transform"]::marker {
   text-transform: var(--viv-marker-text-transform);
 }
-[style*="--viv-marker-text-combine-upright"]::marker {
+[data-viv-style~="--viv-marker-text-combine-upright"]::marker {
   text-combine-upright: var(--viv-marker-text-combine-upright);
 }
-[style*="--viv-marker-text-orientation"]::marker {
+[data-viv-style~="--viv-marker-text-orientation"]::marker {
   text-orientation: var(--viv-marker-text-orientation);
 }
-[style*="--viv-marker-hyphens"]::marker {
+[data-viv-style~="--viv-marker-hyphens"]::marker {
   hyphens: var(--viv-marker-hyphens);
 }
-[style*="--viv-marker-line-height"]::marker {
+[data-viv-style~="--viv-marker-line-height"]::marker {
   line-height: var(--viv-marker-line-height);
 }
-[style*="--viv-marker-tab-size"]::marker {
+[data-viv-style~="--viv-marker-tab-size"]::marker {
   tab-size: var(--viv-marker-tab-size);
 }
-[style*="--viv-marker-text-emphasis-style"]::marker {
+[data-viv-style~="--viv-marker-text-emphasis-style"]::marker {
   text-emphasis-style: var(--viv-marker-text-emphasis-style);
 }
-[style*="--viv-marker-text-emphasis-color"]::marker {
+[data-viv-style~="--viv-marker-text-emphasis-color"]::marker {
   text-emphasis-color: var(--viv-marker-text-emphasis-color);
 }
-[style*="--viv-marker-text-emphasis-position"]::marker {
+[data-viv-style~="--viv-marker-text-emphasis-position"]::marker {
   text-emphasis-position: var(--viv-marker-text-emphasis-position);
 }
-[style*="--viv-marker-text-shadow"]::marker {
+[data-viv-style~="--viv-marker-text-shadow"]::marker {
   text-shadow: var(--viv-marker-text-shadow);
 }
 
@@ -1727,19 +1788,19 @@ span[data-viv-leader] {
 }
 
 /* initial-letter */
-[style*="--viv-initialLetter"]:has(>[data-adapt-pseudo="first-letter"])::first-letter {
+[data-viv-style~="--viv-initialLetter"]:has(>[data-adapt-pseudo="first-letter"])::first-letter {
   -webkit-initial-letter: var(--viv-initialLetter);
   initial-letter: var(--viv-initialLetter);
 }
 
 /* ::first-line metrics for the first line box's strut */
-[style*="--viv-firstLineFontFamily"]::first-line {
+[data-viv-style~="--viv-firstLineFontFamily"]::first-line {
   font-family: var(--viv-firstLineFontFamily);
 }
-[style*="--viv-firstLineFontSize"]::first-line {
+[data-viv-style~="--viv-firstLineFontSize"]::first-line {
   font-size: var(--viv-firstLineFontSize);
 }
-[style*="--viv-firstLineLineHeight"]::first-line {
+[data-viv-style~="--viv-firstLineLineHeight"]::first-line {
   line-height: var(--viv-firstLineLineHeight);
 }
 `;

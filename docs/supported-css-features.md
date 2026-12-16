@@ -26,7 +26,7 @@ In addition, essentially all CSS properties and values supported by the browser 
   - Supports `string`, `raw-string`, `url`, `number`, and unit types, as well as `type(<...>)` syntax for supported CSS value types. See [PR #1975](https://github.com/vivliostyle/vivliostyle.js/pull/1975)
   - Type and unit values are validated against the property where `attr()` is used.
 - [Cross references: `target-counter()`, `target-counters()` and `target-text()`](https://www.w3.org/TR/css-content-3/#cross-references)
-  - Only supported in values of `content` property.
+  - Only supported in values of `content` and `bookmark-label` properties.
 - [`string()` function (Named Strings)](https://www.w3.org/TR/css-content-3/#string-function)
 - [`content()` function](https://www.w3.org/TR/css-content-3/#content-function)
 - [`running()` function (Running Elements)](https://www.w3.org/TR/css-gcpm-3/#running-syntax)
@@ -121,6 +121,7 @@ See [PR #1889](https://github.com/vivliostyle/vivliostyle.js/pull/1889).
 - [`::footnote-marker` pseudo-element](https://www.w3.org/TR/css-gcpm-3/#the-footnote-marker)
   - Supports [`list-style-position: outside`](https://www.w3.org/TR/css-gcpm-3/#footnote-marker-property) for placing the marker outside the footnote body. See [PR #1706](https://github.com/vivliostyle/vivliostyle.js/pull/1706)
   - Both pseudo-elements are also supported for semantic footnotes identified by `role="doc-noteref"` / `role="doc-footnote"` or `epub:type="noteref"` / `epub:type="footnote"`. See [PR #1887](https://github.com/vivliostyle/vivliostyle.js/pull/1887)
+  - The default style of `::footnote-call` and of noterefs (`role="doc-noteref"` or `epub:type="noteref"`, also with `<sup>`) includes [`white-space-trim: discard-before`](#css-text-4) and [`wrap-before: avoid-line`](#css-text-4): the white space before a footnote call is removed, and a footnote call does not start a line. To keep the white space or allow a line break before it, set `white-space-trim: none` or `wrap-before: auto`.
 
 #### Not supported selectors
 
@@ -309,7 +310,8 @@ See also: [Properties in CSS Fonts 3](#css-fonts-3-2)
 - [page-break-inside](https://www.w3.org/TR/CSS2/page.html#propdef-page-break-inside)
 - [position](https://www.w3.org/TR/CSS2/visuren.html#propdef-position)
 - [quotes](https://www.w3.org/TR/CSS2/generate.html#propdef-quotes)
-  - Note: not supported within `@page` rules. [Issue #43](https://github.com/vivliostyle/vivliostyle.js/issues/43)
+  - Also supported in `@page` rules and page-margin boxes. See [PR #2290](https://github.com/vivliostyle/vivliostyle.js/pull/2290)
+  - `auto` uses default quotation marks rather than selecting them based on the content language.
 - [right](https://www.w3.org/TR/CSS2/visuren.html#propdef-right)
 - [table-layout](https://www.w3.org/TR/CSS2/tables.html#propdef-table-layout)
 - [text-align](https://www.w3.org/TR/CSS2/text.html#propdef-text-align)
@@ -335,6 +337,9 @@ See also: [Properties in CSS Fonts 3](#css-fonts-3-2)
   - Only effective when specified within an `@page` rule without page selectors
 - [size](https://www.w3.org/TR/css-page-3/#page-size-prop)
   - Supports all required values and proposed values `A0`-`A10`, `B0`-`B10`, `C0`-`C10` and `JIS-B0`-`JIS-B10`. See [PR #713](https://github.com/vivliostyle/vivliostyle.js/pull/713)
+  - Chromium prints mixed page sizes using each page's specified size. Firefox prints them on sheets of one size, turned to each page's orientation. See [PR #2292](https://github.com/vivliostyle/vivliostyle.js/pull/2292)
+- [page-orientation](https://drafts.csswg.org/css-page-3/#page-orientation-prop)
+  - Supports `upright`, `rotate-left`, and `rotate-right`. Rotation is applied after layout in print output in Chromium and Firefox; pages are displayed unrotated in the viewer. See [PR #2292](https://github.com/vivliostyle/vivliostyle.js/pull/2292)
 - crop-offset
   - Specifies distance between the edge of the trim size and the edge of the output page media size
   - This property is not standardized yet. See [Issue #913](https://github.com/vivliostyle/vivliostyle.js/issues/913)
@@ -361,6 +366,14 @@ See also:
 - [At-rules in CSS Generated Content for Paged Media (GCPM) 3](#css-generated-content-for-paged-media-gcpm-3)
 - [Values - Cross references, string(), content(), running(), element(), and leader() functions](#values)
 
+### [CSS Generated Content 3](https://www.w3.org/TR/css-content-3/)
+
+- [bookmark-level, bookmark-label, bookmark-state (Bookmarks)](https://www.w3.org/TR/css-content-3/#bookmark-generation)
+  - The bookmarks generate the table of contents shown in the TOC box of the viewer and returned by `getTOC()`, which Vivliostyle CLI uses for PDF bookmarks. See [PR #2258](https://github.com/vivliostyle/vivliostyle.js/pull/2258)
+  - A navigation document specified in the EPUB package document or in the publication manifest takes precedence over the CSS bookmarks.
+  - `bookmark-state` sets whether the entry is initially expanded in the TOC box, and is returned as the `state` of the entry by `getTOC()`.
+  - Note: Bookmarks on `::before` and `::after` pseudo-elements are not supported. In `bookmark-label`, a cross reference to a target that has not been laid out yet is shown as `??`.
+
 ### [CSS Fragmentation 3](https://www.w3.org/TR/css-break-3/)
 
 - [break-after](https://www.w3.org/TR/css-break-3/#propdef-break-after)
@@ -379,12 +392,12 @@ See also:
 ### [CSS Page Floats](https://drafts.csswg.org/css-page-floats/)
 
 - [clear](https://drafts.csswg.org/css-page-floats/#propdef-clear)
-  - Supports [`none`, `inline-start`, `inline-end`, `block-start`, `block-end`, `left`, `right`, `top`, `bottom`, `both`, `all`, `same`](https://drafts.csswg.org/css-page-floats/#propdef-clear) values.
+  - Supports `none`, `inline-start`, `inline-end`, `block-start`, `block-end`, `left`, `right`, `top`, `bottom`, `both`, `all`, `same`, `page`, `column`, and `region` values.
   - When `all` is specified on a block-level box (not a page float), the block-start edge of the box gets pushed down so that the edge comes after any block-start/block-end page float of which anchors are before the box in the document order.
   - When a `clear` value is specified on a page float, it is placed so that it comes after any of preceding page floats.
   - `same` value means the same direction as one which the page float is floated to.
   - If a page float with `float: snap-block` would be placed at the block-start end but a `clear` value on it forbidden such placement, the float is instead placed at the block-end side (unless the `clear` value also forbidden such placement).
-  - The `page`, `column`, and `region` values ensure that preceding page floats are placed before the page/column/region containing the element that has the `clear` property, which can be a page float, a normal float, or a block-level box.
+  - The `page`, `column`, and `region` values ensure that preceding page floats are placed before the page/column/region containing the element that has the `clear` property, which can be a page float, a normal float, or a block-level box. These values are supported as extensions to the current CSS Page Floats draft. See [Issue #1551](https://github.com/vivliostyle/vivliostyle.js/issues/1551).
 - [float](https://drafts.csswg.org/css-page-floats/#propdef-float)
   - Supports [`block-start`, `block-end`, `inline-start`, `inline-end`, `snap-block`, `left`, `right`, `top`, `bottom` and `none`](https://drafts.csswg.org/css-page-floats/#propdef-float) values.
   - Supports values combining keywords. For example,
@@ -493,17 +506,31 @@ See also: [At-rules in CSS Fonts 3](#css-fonts-3)
 - [text-align-last](https://www.w3.org/TR/css-text-3/#text-align-last-property)
   - Note: While `text-align` property is a shorthand in CSS Text 3, Vivliostyle treats `text-align` for now as an independent property (defined in CSS 2.1) rather than a shorthand.
 - [white-space](https://www.w3.org/TR/css-text-3/#white-space-property)
+  - In CSS Text 4, `white-space` is a shorthand for `white-space-collapse`, `text-wrap-mode`, and `white-space-trim`; the shorthand is expanded accordingly.
 - [word-break](https://www.w3.org/TR/css-text-3/#word-break-property)
 
 ### [CSS Text 4](https://www.w3.org/TR/css-text-4/)
 
 - [text-autospace](https://www.w3.org/TR/css-text-4/#text-autospace-property)
   - Supported values: `normal | no-autospace | [ ideograph-alpha || ideograph-numeric ] | auto`
+  - The browser's native `text-autospace` is used for the text within an element where the browser supports the value. Otherwise, and at element boundaries, where browsers behave differently, Vivliostyle's own implementation is used. At element boundaries, the spacing is determined by the innermost element containing the boundary, as defined in CSS Text 4. See [Issue #2151](https://github.com/vivliostyle/vivliostyle.js/issues/2151).
+  - In SVG, the browser's default values of `text-autospace` and `text-spacing-trim` apply.
 - [text-spacing-trim](https://www.w3.org/TR/css-text-4/#text-spacing-trim-property)
-  - Values: `space-all | normal | space-first | trim-start | trim-both | auto`
+  - Values: `space-all | normal | space-first | trim-start | trim-both | trim-all | auto`
+  - The browser's native `text-spacing-trim` is used where the browser supports it (currently Chromium) and the fonts used can trim all the punctuation in the inline formatting context. Vivliostyle's own implementation is used together with it for the behavior the browser does not provide, such as setting fullwidth closing punctuation half-width at the end of a line for `trim-both`, and `hanging-punctuation`. Otherwise, Vivliostyle's own implementation is used throughout the inline formatting context. See [Issue #2151](https://github.com/vivliostyle/vivliostyle.js/issues/2151).
+  - `trim-all` is always processed by Vivliostyle's own implementation, since browsers do not support it. Fullwidth colon punctuation (`：；`) is treated as fullwidth middle dot punctuation except in Simplified Chinese, and fullwidth dot punctuation (`、。，．`) only in Traditional Chinese. See [Issue #2214](https://github.com/vivliostyle/vivliostyle.js/issues/2214).
+  - In vertical text, Vivliostyle's own implementation does not trim the fullwidth colon punctuation other than the fullwidth colon (`：`) in Japanese, since it is usually not rotated, unless the text is set sideways (e.g., `text-orientation: sideways`).
 - [text-spacing](https://www.w3.org/TR/css-text-4/#text-spacing-property)
   - Values: `normal | none | auto | [<autospace> || <spacing-trim>]`
   - Note: This is a shorthand property that sets the `text-autospace` and `text-spacing-trim` properties. See [PR #1142](https://github.com/vivliostyle/vivliostyle.js/pull/1142)
+- [white-space-trim](https://www.w3.org/TR/css-text-4/#white-space-trim)
+  - Supports `none | discard-before || discard-after || discard-inner`. See [Issue #2396](https://github.com/vivliostyle/vivliostyle.js/issues/2396)
+- [wrap-before, wrap-after](https://www.w3.org/TR/css-text-4/#wrap-before)
+  - Values: `auto | avoid | avoid-line | avoid-flex | line | flex`
+  - Where the browser does not support these properties, Vivliostyle's own implementation processes `avoid`, `avoid-line` and `line` on inline boxes that are not atomic (`display: inline`, and for `avoid` and `avoid-line` also `display: ruby`): `avoid` and `avoid-line` put U+2060 WORD JOINER at the start or end of the box, and `line` forces a line break before or after the box, which makes no empty line at the start of a line. `avoid-flex` and `flex` are valid only where the browser supports them, and are left to the browser. See [Issue #2397](https://github.com/vivliostyle/vivliostyle.js/issues/2397)
+  - For example, `::footnote-call { wrap-before: avoid-line; }` keeps footnote calls from starting a line. This is in the default style of footnote calls (see [`::footnote-call`](#css-generated-content-for-paged-media-gcpm-3)).
+  - As with a word joiner, `text-autospace` does not apply at the boundary where the line break is avoided, but adjacent punctuation is still trimmed by `text-spacing-trim`. The line may still break at white space next to the box, since browsers break after a space even before a word joiner. The `inherit` keyword is treated as `auto`.
+  - The forced line break of `line` is inside the box, so the box's margin, border and padding at the inline start (for `wrap-before`) or inline end (for `wrap-after`) stay on the other side of the break, and make a line of their own at the start or end of a block.
 
 ### [CSS Text Decoration 3](https://www.w3.org/TR/css-text-decor-3/)
 
@@ -565,7 +592,8 @@ Vivliostyle supports CSS multi-column layout, but the behavior differs depending
 - [text-combine-upright](https://www.w3.org/TR/css-writing-modes-3/#propdef-text-combine-upright)
 - [text-orientation](https://www.w3.org/TR/css-writing-modes-3/#propdef-text-orientation)
 - [unicode-bidi](https://www.w3.org/TR/css-writing-modes-3/#propdef-unicode-bidi)
-- [writing-mode](https://www.w3.org/TR/css-writing-modes-3/#propdef-writing-mode)
+- [writing-mode](https://www.w3.org/TR/css-writing-modes-4/#propdef-writing-mode)
+  - Supports `horizontal-tb`, `vertical-rl`, `vertical-lr`, `sideways-rl`, and `sideways-lr`.
 
 ### [CSS Flexible Box 1](https://www.w3.org/TR/css-flexbox-1/)
 

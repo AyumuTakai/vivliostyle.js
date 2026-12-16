@@ -318,11 +318,24 @@ export class Mapper {
     return unloadedCount > 0;
   }
 
+  /**
+   * Waits until no font is loading. The fonts are waited for, rather than
+   * checked at intervals, which delayed every document by the interval even
+   * when the fonts were loaded at once (e.g. from the cache).
+   */
   private async waitFontLoading(): Promise<boolean> {
     const fonts = this.head.ownerDocument.fonts; // FontFaceSet
-    do {
-      await TaskUtil.sleep(20);
-    } while (fonts.status === "loading");
-    return true;
+    for (;;) {
+      const loading: Promise<FontFace>[] = [];
+      fonts.forEach((fontFace) => {
+        if (fontFace.status === "loading") {
+          loading.push(fontFace.loaded);
+        }
+      });
+      if (loading.length === 0) {
+        return true;
+      }
+      await Promise.allSettled(loading);
+    }
   }
 }

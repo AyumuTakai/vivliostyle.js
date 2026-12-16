@@ -16,9 +16,11 @@
  * along with Vivliostyle.js.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+import * as adapt_base from "../../../src/vivliostyle/base";
 import * as adapt_epub from "../../../src/vivliostyle/epub";
 import * as adapt_logging from "../../../src/vivliostyle/logging";
 import * as adapt_viewer from "../../../src/vivliostyle/adaptive-viewer";
+import * as adapt_taskutil from "../../../src/vivliostyle/task-util";
 import * as adapt_vtree from "../../../src/vivliostyle/vtree";
 import * as adapt_xmldoc from "../../../src/vivliostyle/xml-doc";
 import * as vivliostyle_plugin from "../../../src/vivliostyle/plugin";
@@ -112,6 +114,9 @@ describe("epub", function () {
       viewer.pageSheetSizeAlreadySet = true;
       viewer.pixelRatio = 1;
 
+      viewer.printPageSizes = new Map(
+        Object.entries(viewer.pageSizes).map(([k, v]) => [Number(k), v]),
+      );
       viewer.truncatePageSizes(2);
 
       expect(viewer.pageSizes).toEqual([
@@ -134,6 +139,9 @@ describe("epub", function () {
       viewer.pageSheetSizeAlreadySet = true;
       viewer.pixelRatio = 1;
 
+      viewer.printPageSizes = new Map(
+        Object.entries(viewer.pageSizes).map(([k, v]) => [Number(k), v]),
+      );
       viewer.truncatePageSizes(5);
 
       expect(viewer.pageSizes.length).toBe(5);
@@ -156,6 +164,9 @@ describe("epub", function () {
       viewer.pageSheetSizeAlreadySet = true;
       viewer.pixelRatio = 1;
 
+      viewer.printPageSizes = new Map(
+        Object.entries(viewer.pageSizes).map(([k, v]) => [Number(k), v]),
+      );
       viewer.truncatePageSizes(2);
 
       expect(viewer.pageSizes.length).toBe(2);
@@ -163,6 +174,203 @@ describe("epub", function () {
         "size: 75pt 75pt",
       );
       expect(viewer.pageRuleStyleElement.textContent).not.toContain("750pt");
+    });
+  });
+
+  describe("print page rules (Issue #1474, #1993)", function () {
+    it("names each page by its printed size and orientation", function () {
+      expect(
+        adapt_viewer.getPrintPageName({
+          width: 559.37,
+          height: 793.701,
+          orientation: "upright",
+        }),
+      ).toBe("vivliostyle-page-420x596");
+      expect(
+        adapt_viewer.getPrintPageName({
+          width: 793.701,
+          height: 559.37,
+          orientation: "rotate-left",
+        }),
+      ).toBe("vivliostyle-page-596x420-rotate-left");
+    });
+
+    it("creates a named page rule for each page size and orientation", function () {
+      var rules = adapt_viewer
+        .createPrintPageRules(
+          [
+            { width: 400, height: 600, orientation: "upright" },
+            { width: 600, height: 400, orientation: "upright" },
+            { width: 600, height: 400, orientation: "upright" },
+            { width: 600, height: 400, orientation: "rotate-right" },
+            { width: 200, height: 300, orientation: "upright" },
+          ],
+          1,
+          true,
+        )
+        .split("\n");
+      expect(rules).toEqual([
+        "@page {size: 300pt 450pt; margin: 0 -2pt -2pt 0;}",
+        "@page vivliostyle-page-300x450 {size: 300pt 450pt; margin: 0 -2pt -2pt 0;}",
+        "@page vivliostyle-page-450x300 {size: 450pt 300pt; margin: 0 -2pt -2pt 0;}",
+        "@page vivliostyle-page-450x300-rotate-right {size: 450pt 300pt; margin: 0 -2pt -2pt 0; page-orientation: rotate-right;}",
+        "@page vivliostyle-page-150x225 {size: 150pt 225pt; margin: 0 -2pt -2pt 0;}",
+      ]);
+    });
+
+    it("makes the default page rule portrait for mixed orientations", function () {
+      var rules = adapt_viewer
+        .createPrintPageRules(
+          [
+            { width: 800, height: 400, orientation: "upright" },
+            { width: 400, height: 600, orientation: "upright" },
+          ],
+          1,
+          true,
+        )
+        .split("\n");
+      expect(rules[0]).toBe(
+        "@page {size: 300pt 600pt; margin: 0 -2pt -2pt 0;}",
+      );
+    });
+
+    it("uses the largest width and height without named page support", function () {
+      expect(
+        adapt_viewer.createPrintPageRules(
+          [
+            { width: 400, height: 600, orientation: "upright" },
+            { width: 600, height: 400, orientation: "rotate-left" },
+          ],
+          1,
+          false,
+        ),
+      ).toBe("@page {size: 450pt 450pt; margin: 0 -2pt -2pt 0;}");
+    });
+
+    it("scales the negative page margins with the pixel ratio", function () {
+      expect(
+        adapt_viewer
+          .createPrintPageRules(
+            [{ width: 400, height: 600, orientation: "upright" }],
+            2,
+            true,
+          )
+          .split("\n"),
+      ).toEqual([
+        "@page {size: 300pt 450pt; margin: 0 -302pt -452pt 0;}",
+        "@page vivliostyle-page-300x450 {size: 300pt 450pt; margin: 0 -302pt -452pt 0;}",
+      ]);
+    });
+
+    it("regenerates page rules only when a page adds a page name or size", function () {
+      var viewer = Object.create(adapt_viewer.AdaptiveViewer.prototype);
+      viewer.pageSizes = [];
+      viewer.printPageSizes = new Map();
+      viewer.pageRuleStyleElement = document.createElement("style");
+      viewer.pageSheetSizeAlreadySet = false;
+      viewer.pixelRatio = 1;
+      var left = document.createElement("div");
+      left.setAttribute("data-vivliostyle-page-orientation", "rotate-left");
+      var right = document.createElement("div");
+      right.setAttribute("data-vivliostyle-page-orientation", "rotate-right");
+      // Rendered page containers are in the document
+      var root = document.createElement("div");
+      document.body.appendChild(root);
+      root.append(left, right);
+
+      for (var i = 0; i < 6; i++) {
+        viewer.setPageSize(
+          { width: 600, height: 400 },
+          {},
+          0,
+          i + 1,
+          i % 2 ? right : left,
+        );
+      }
+      var rules = viewer.pageRuleStyleElement.textContent;
+      expect(rules).toContain("-rotate-left");
+      expect(rules).toContain("-rotate-right");
+
+      // A page with a page name and size already covered keeps the rules.
+      viewer.pageRuleStyleElement.textContent = "unchanged";
+      viewer.setPageSize({ width: 600, height: 400 }, {}, 0, 7, left);
+      expect(viewer.pageRuleStyleElement.textContent).toBe("unchanged");
+
+      // A new portrait page changes the unnamed @page rule.
+      viewer.setPageSize({ width: 400, height: 600 }, {}, 0, 8);
+      expect(viewer.pageRuleStyleElement.textContent).toContain(
+        "@page {size: 300pt 450pt;",
+      );
+      root.remove();
+    });
+
+    it("keeps the rules of pages whose page numbers overlap", function () {
+      // Concatenated documents can both start at page 1 (startPage), so
+      // their pages are reported with the same page index.
+      var viewer = Object.create(adapt_viewer.AdaptiveViewer.prototype);
+      viewer.pageSizes = [];
+      viewer.printPageSizes = new Map();
+      viewer.pageRuleStyleElement = document.createElement("style");
+      viewer.pageSheetSizeAlreadySet = false;
+      viewer.pixelRatio = 1;
+      var root = document.createElement("div");
+      document.body.appendChild(root);
+      var first = document.createElement("div");
+      var second = document.createElement("div");
+      root.append(first, second);
+      try {
+        viewer.setPageSize({ width: 400, height: 600 }, {}, 0, 0, first);
+        viewer.setPageSize({ width: 600, height: 400 }, {}, 1, 0, second);
+        viewer.truncatePageSizes(1);
+
+        var rules = viewer.pageRuleStyleElement.textContent;
+        expect(rules).toContain("@page {size: 300pt 450pt;");
+        if (CSS.supports("page", "auto")) {
+          expect(rules).toContain("vivliostyle-page-300x450 ");
+          expect(rules).toContain("vivliostyle-page-450x300 ");
+        }
+
+        // A page removed from the document no longer counts.
+        second.remove();
+        viewer.truncatePageSizes(1);
+        expect(viewer.pageRuleStyleElement.textContent).not.toContain(
+          "450x300",
+        );
+      } finally {
+        root.remove();
+      }
+    });
+
+    it("gives the page container the page name and keeps its orientation", function () {
+      var viewer = Object.create(adapt_viewer.AdaptiveViewer.prototype);
+      viewer.pageSizes = [];
+      viewer.printPageSizes = new Map();
+      viewer.pageRuleStyleElement = document.createElement("style");
+      viewer.pageSheetSizeAlreadySet = false;
+      viewer.pixelRatio = 1;
+      var container = document.createElement("div");
+      container.setAttribute(
+        "data-vivliostyle-page-orientation",
+        "rotate-left",
+      );
+      document.body.appendChild(container);
+
+      viewer.setPageSize({ width: 600, height: 400 }, {}, 0, 1, container);
+
+      expect(viewer.pageSizes[1]).toEqual({
+        width: 600,
+        height: 400,
+        orientation: "rotate-left",
+      });
+      expect(container.style.getPropertyValue("page")).toBe(
+        CSS.supports("page", "auto")
+          ? "vivliostyle-page-450x300-rotate-left"
+          : "",
+      );
+      expect(viewer.pageRuleStyleElement.textContent).toContain(
+        "size: 450pt 300pt",
+      );
+      container.remove();
     });
   });
 
@@ -204,6 +412,242 @@ describe("epub", function () {
     });
   });
 
+  describe("OPSDocStore publication style sheets", function () {
+    var pubCss = "data:text/css,.pub%7Bcolor:red%7D";
+    var docCss = "data:text/css,.doc%7Bcolor:blue%7D";
+    var docUrl = "https://example.com/book/chapter1.html";
+
+    function parseDoc(head) {
+      return new DOMParser().parseFromString(
+        "<html xmlns='http://www.w3.org/1999/xhtml'><head>" +
+          head +
+          "</head><body></body></html>",
+        "application/xhtml+xml",
+      );
+    }
+
+    // The style key is the concatenation of the URLs (and texts) of the style
+    // sources in cascade order.
+    function styleKeyFor(store, url) {
+      var style = store.styleByDocURL[url];
+      return Object.keys(store.styleByKey).find(function (key) {
+        return store.styleByKey[key] === style;
+      });
+    }
+
+    it("inserts publication style sheets after the document's author style sheets and before the viewer's author style sheets", function (done) {
+      var viewerCss = "data:text/css,.viewer%7Bcolor:green%7D";
+      var store = new adapt_epub.EPUBDocStore([{ url: viewerCss }]);
+      var doc = parseDoc("<link rel='stylesheet' href='" + docCss + "'/>");
+
+      store
+        .setPublicationStyleSheets([{ url: pubCss }], [docUrl + "#frag"])
+        .then(function () {
+          store.addDocument(docUrl, doc).then(function () {
+            var key = styleKeyFor(store, docUrl);
+            expect(key.indexOf(docCss)).toBeGreaterThan(-1);
+            expect(key.indexOf(pubCss)).toBeGreaterThan(key.indexOf(docCss));
+            expect(key.indexOf(viewerCss)).toBeGreaterThan(key.indexOf(pubCss));
+            done();
+          });
+        });
+    });
+
+    it("keeps the document's own link to a publication style sheet instead of applying it again", function (done) {
+      var store = new adapt_epub.EPUBDocStore();
+      var doc = parseDoc(
+        "<link rel='stylesheet' href='" +
+          pubCss +
+          "'/><link rel='stylesheet' href='" +
+          docCss +
+          "'/>",
+      );
+
+      store
+        .setPublicationStyleSheets([{ url: pubCss }], [docUrl])
+        .then(function () {
+          store.addDocument(docUrl, doc).then(function () {
+            var key = styleKeyFor(store, docUrl);
+            expect(key.split(pubCss).length).toBe(2);
+            expect(key.indexOf(pubCss)).toBeLessThan(key.indexOf(docCss));
+            done();
+          });
+        });
+    });
+
+    it("shares the cached style between documents with the same style sources", function (done) {
+      var store = new adapt_epub.EPUBDocStore();
+      var docUrl2 = "https://example.com/book/chapter2.html";
+
+      store
+        .setPublicationStyleSheets([{ url: pubCss }], [docUrl, docUrl2])
+        .then(function () {
+          store.addDocument(docUrl, parseDoc("")).then(function () {
+            store.addDocument(docUrl2, parseDoc("")).then(function () {
+              expect(store.styleByDocURL[docUrl2]).toBe(
+                store.styleByDocURL[docUrl],
+              );
+              expect(styleKeyFor(store, docUrl2)).toContain(pubCss);
+              done();
+            });
+          });
+        });
+    });
+
+    it("does not apply a publication style sheet that the document links for a specific media", function (done) {
+      var store = new adapt_epub.EPUBDocStore();
+      var doc = parseDoc(
+        "<link rel='stylesheet' media='screen' href='" + pubCss + "'/>",
+      );
+
+      store
+        .setPublicationStyleSheets([{ url: pubCss }], [docUrl])
+        .then(function () {
+          store.addDocument(docUrl, doc).then(function () {
+            var key = styleKeyFor(store, docUrl);
+            expect(key.split(pubCss).length).toBe(2);
+            done();
+          });
+        });
+    });
+
+    it("does not apply a publication style sheet that the document links as an alternate style sheet", function (done) {
+      var store = new adapt_epub.EPUBDocStore();
+      var doc = parseDoc(
+        "<link rel='alternate stylesheet' title='Alt' href='" + pubCss + "'/>",
+      );
+
+      store
+        .setPublicationStyleSheets([{ url: pubCss }], [docUrl])
+        .then(function () {
+          store.addDocument(docUrl, doc).then(function () {
+            expect(styleKeyFor(store, docUrl)).not.toContain(pubCss);
+            done();
+          });
+        });
+    });
+
+    it("recognizes link types of the document case-insensitively", function (done) {
+      var store = new adapt_epub.EPUBDocStore();
+      var doc = parseDoc(
+        "<link rel='StyleSheet' media='screen' href='" +
+          pubCss +
+          "'/><link rel=' Alternate StyleSheet ' title='Alt' href='" +
+          docCss +
+          "'/>",
+      );
+
+      store
+        .setPublicationStyleSheets([{ url: pubCss }, { url: docCss }], [docUrl])
+        .then(function () {
+          store.addDocument(docUrl, doc).then(function () {
+            var key = styleKeyFor(store, docUrl);
+            // The document's own screen-only link is used, and the
+            // publication style sheets are not applied again.
+            expect(key.split(pubCss).length).toBe(2);
+            expect(key).toContain("^screen^");
+            expect(key).not.toContain(docCss);
+            done();
+          });
+        });
+    });
+
+    it("does not share the cached style between documents linking a style sheet for different media", function (done) {
+      var store = new adapt_epub.EPUBDocStore();
+      var docUrl2 = "https://example.com/book/chapter2.html";
+
+      store
+        .setPublicationStyleSheets([{ url: pubCss }], [docUrl, docUrl2])
+        .then(function () {
+          store
+            .addDocument(
+              docUrl,
+              parseDoc(
+                "<link rel='stylesheet' media='screen' href='" + pubCss + "'/>",
+              ),
+            )
+            .then(function () {
+              store.addDocument(docUrl2, parseDoc("")).then(function () {
+                expect(store.styleByDocURL[docUrl2]).not.toBe(
+                  store.styleByDocURL[docUrl],
+                );
+                done();
+              });
+            });
+        });
+    });
+
+    function parseRedirectedDocument(store, requestedURL, loadedURL) {
+      return store.parseOPSResource({
+        status: 200,
+        statusText: "",
+        url: loadedURL,
+        requestedURL: requestedURL,
+        contentType: null,
+        responseText: null,
+        responseXML: parseDoc(""),
+        responseBlob: null,
+      });
+    }
+
+    it("applies publication style sheets to a redirected reading order document", function (done) {
+      var store = new adapt_epub.EPUBDocStore();
+      var loadedUrl = "https://example.com/book/chapter1";
+
+      store
+        .setPublicationStyleSheets([{ url: pubCss }], [docUrl])
+        .then(function () {
+          parseRedirectedDocument(store, docUrl, loadedUrl).then(function () {
+            expect(styleKeyFor(store, loadedUrl)).toContain(pubCss);
+            done();
+          });
+        });
+    });
+
+    it("recomputes the style of a redirected document loaded before the publication style sheets are set", function (done) {
+      var store = new adapt_epub.EPUBDocStore();
+      var loadedUrl = "https://example.com/book/chapter1";
+
+      parseRedirectedDocument(store, docUrl, loadedUrl).then(function () {
+        expect(styleKeyFor(store, loadedUrl)).not.toContain(pubCss);
+        store
+          .setPublicationStyleSheets([{ url: pubCss }], [docUrl])
+          .then(function () {
+            expect(styleKeyFor(store, loadedUrl)).toContain(pubCss);
+            done();
+          });
+      });
+    });
+
+    it("does not apply publication style sheets to other documents", function (done) {
+      var store = new adapt_epub.EPUBDocStore();
+      var otherUrl = "https://example.com/book/other.html";
+
+      store
+        .setPublicationStyleSheets([{ url: pubCss }], [docUrl])
+        .then(function () {
+          store.addDocument(otherUrl, parseDoc("")).then(function () {
+            expect(styleKeyFor(store, otherUrl)).not.toContain(pubCss);
+            done();
+          });
+        });
+    });
+
+    it("recomputes the style of a document loaded before the publication style sheets are set", function (done) {
+      var store = new adapt_epub.EPUBDocStore();
+
+      store.addDocument(docUrl, parseDoc("")).then(function () {
+        expect(styleKeyFor(store, docUrl)).not.toContain(pubCss);
+        store
+          .setPublicationStyleSheets([{ url: pubCss }], [docUrl])
+          .then(function () {
+            expect(styleKeyFor(store, docUrl)).toContain(pubCss);
+            done();
+          });
+      });
+    });
+  });
+
   describe("OPFDoc", function () {
     describe("fromWebPubManifest", function () {
       it("creates a primary entry for data: URL documents", async function () {
@@ -240,6 +684,108 @@ describe("epub", function () {
         expect(opf.items.length).toBe(1);
         expect(opf.spine.length).toBe(1);
         expect(opf.items[0].src).toBe("https://example.com/webpub/");
+      });
+
+      it("resolves TOC links against the base URL of a redirected primary entry", function (done) {
+        var store = new adapt_epub.EPUBDocStore();
+        var doc = new DOMParser().parseFromString(
+          "<html><head><base href='chapters/'></head><body>" +
+            "<nav role='doc-toc'><ol><li><a href='chapter1.html'>1</a></li>" +
+            "<li><a href='#top'>top</a></li>" +
+            "<li><a href='../index.html#top'>top</a></li></ol></nav></body></html>",
+          "text/html",
+        );
+        // The requested /start was redirected to /book/index.html.
+        new adapt_xmldoc.XMLDocHolder(
+          null,
+          "https://example.com/book/index.html",
+          doc,
+        );
+
+        adapt_epub.OPFDoc.fromWebPubManifest(
+          store,
+          "https://example.com/start",
+          {},
+          doc,
+        ).then(function (opf) {
+          expect(opf.spine.map((item) => item.src)).toEqual([
+            "https://example.com/start",
+            "https://example.com/book/chapters/chapter1.html",
+          ]);
+          done();
+        });
+      });
+
+      it("applies resources with rel stylesheet to the reading order documents", function (done) {
+        var store = new adapt_epub.EPUBDocStore();
+        spyOn(store, "setPublicationStyleSheets").and.callThrough();
+        var manifest = {
+          readingOrder: ["chapter1.html", { url: "chapter2.html" }],
+          resources: [
+            { url: "css/a.css", rel: "stylesheet" },
+            { url: "css/a.css", rel: "stylesheet" },
+            { url: "css/b", rel: ["Stylesheet"], encodingFormat: "text/css" },
+            { href: "css/c.css", rel: "stylesheet", type: "text/css" },
+            { url: "css/alt.css", rel: ["stylesheet", "alternate"] },
+            {
+              url: "css/not-css.css",
+              rel: "stylesheet",
+              encodingFormat: "text/plain",
+            },
+            { url: "css/listed.css", encodingFormat: "text/css" },
+            "css/listed2.css",
+            { url: "toc.html", rel: "contents" },
+          ],
+        };
+
+        adapt_epub.OPFDoc.fromWebPubManifest(
+          store,
+          "https://example.com/book/publication.json",
+          manifest,
+          undefined,
+          "https://example.com/book/publication.json",
+        ).then(function (opf) {
+          expect(store.setPublicationStyleSheets).toHaveBeenCalledWith(
+            [
+              { url: "https://example.com/book/css/a.css" },
+              { url: "https://example.com/book/css/b" },
+              { url: "https://example.com/book/css/c.css" },
+            ],
+            [
+              "https://example.com/book/chapter1.html",
+              "https://example.com/book/chapter2.html",
+            ],
+          );
+          expect(
+            opf.spine.map(function (item) {
+              return item.src;
+            }),
+          ).toEqual([
+            "https://example.com/book/chapter1.html",
+            "https://example.com/book/chapter2.html",
+          ]);
+          expect(opf.toc.src).toBe("https://example.com/book/toc.html");
+          done();
+        });
+      });
+
+      it("does not set publication style sheets without rel stylesheet resources", function (done) {
+        var store = new adapt_epub.EPUBDocStore();
+        spyOn(store, "setPublicationStyleSheets").and.callThrough();
+
+        adapt_epub.OPFDoc.fromWebPubManifest(
+          store,
+          "https://example.com/book/publication.json",
+          {
+            readingOrder: ["chapter1.html"],
+            resources: [{ url: "css/a.css", encodingFormat: "text/css" }],
+          },
+          undefined,
+          "https://example.com/book/publication.json",
+        ).then(function () {
+          expect(store.setPublicationStyleSheets).not.toHaveBeenCalled();
+          done();
+        });
       });
 
       ["%23", "%3F", "%3A"].forEach(function (encodedCharacter) {
@@ -1096,6 +1642,74 @@ describe("epub", function () {
       });
     });
 
+    it("goes to the next spine item when an incomplete spine item ends at the current page", function (done) {
+      var view = Object.create(adapt_epub.OPFView.prototype);
+      var lastPage = { side: "right" };
+      var nextSpinePage = { side: "left" };
+      var viewItem = { complete: false, pages: [{}, lastPage] };
+      var nextViewItem = { complete: false, pages: [nextSpinePage] };
+      view.opf = { spine: [{}, {}] };
+      view.spineItems = [viewItem, nextViewItem];
+      spyOn(view, "getPageViewItem").and.callFake(function (spineIndex) {
+        return Promise.resolve(view.spineItems[spineIndex]);
+      });
+      spyOn(view, "findPage").and.callFake(function (position) {
+        if (position.spineIndex === 0) {
+          // Laying out the rest of the spine item adds no page: the last
+          // page is returned again.
+          viewItem.complete = true;
+          return Promise.resolve({
+            page: lastPage,
+            position: { spineIndex: 0, pageIndex: 1, offsetInItem: -1 },
+          });
+        }
+        return Promise.resolve({
+          page: nextSpinePage,
+          position: { spineIndex: 1, pageIndex: 0, offsetInItem: -1 },
+        });
+      });
+
+      view
+        .nextPage({ spineIndex: 0, pageIndex: 1, offsetInItem: -1 }, true)
+        .then(function (result) {
+          expect(result.page).toBe(nextSpinePage);
+          expect(result.position.spineIndex).toBe(1);
+          expect(view.findPage.calls.argsFor(0)[0]).toEqual({
+            spineIndex: 0,
+            pageIndex: 2,
+            offsetInItem: -1,
+          });
+          done();
+        });
+    });
+
+    it("shows the current page again when the last spine item ends at it", function (done) {
+      var view = Object.create(adapt_epub.OPFView.prototype);
+      var lastPage = { side: "right" };
+      var viewItem = { complete: false, pages: [{}, lastPage] };
+      view.opf = { spine: [{}] };
+      view.spineItems = [viewItem];
+      spyOn(view, "getPageViewItem").and.callFake(function (spineIndex) {
+        return Promise.resolve(view.spineItems[spineIndex]);
+      });
+      spyOn(view, "findPage").and.callFake(function () {
+        viewItem.complete = true;
+        return Promise.resolve({
+          page: lastPage,
+          position: { spineIndex: 0, pageIndex: 1, offsetInItem: -1 },
+        });
+      });
+
+      view
+        .nextPage({ spineIndex: 0, pageIndex: 1, offsetInItem: -1 }, true)
+        .then(function (result) {
+          // The viewer reports the page again, now as the last page.
+          expect(result.page).toBe(lastPage);
+          expect(view.findPage.calls.count()).toBe(1);
+          done();
+        });
+    });
+
     it("reuses the requested slot when a final-page rerender shrinks the spine", function (done) {
       var view = Object.create(adapt_epub.OPFView.prototype);
       var page = {
@@ -1138,6 +1752,8 @@ describe("epub", function () {
             return 0;
           },
           pushPageNumberContext: function () {},
+          removePageFloatLayoutContextOfPreviousLayout: function () {},
+          replacePageFloatLayoutContextOfPreviousLayout: function () {},
           restorePageNumberContextDepth: function () {},
           layoutNextPage: function () {
             return Promise.resolve(null);
@@ -1160,6 +1776,13 @@ describe("epub", function () {
       ];
       view.counterStore = {
         finishPage: function () {},
+        takeTargetMoved: function () {
+          return false;
+        },
+        takeChangedTargetTextIds: function () {
+          return new Set();
+        },
+        setCurrentSpinePageOffset: function () {},
         discardReferencesFromPage: jasmine.createSpy(),
       };
       view.isInCounterResolveScope = function () {
@@ -1270,6 +1893,80 @@ describe("epub", function () {
       expect(epageCountCallback).not.toHaveBeenCalled();
     });
 
+    it("returns the surviving page and its position after a recursive rerender shrinks pagination", function (done) {
+      var view = Object.create(adapt_epub.OPFView.prototype);
+      var oldPage = {
+        spineIndex: 0,
+        offset: 100,
+        embeddedContentFetchers: [],
+        container: document.createElement("div"),
+      };
+      var survivingPage = { spineIndex: 0, offset: 100 };
+      var viewItem = {
+        item: { spineIndex: 0 },
+        layoutPositions: [{}, {}, {}],
+        pages: [{}, survivingPage],
+        pageCounterStarts: [],
+        instance: {
+          getPageNumberContextDepth: function () {
+            return 0;
+          },
+          pushPageNumberContext: function () {},
+          removePageFloatLayoutContextOfPreviousLayout: function () {},
+          replacePageFloatLayoutContextOfPreviousLayout: function () {},
+          restorePageNumberContextDepth: function () {},
+          layoutNextPage: function () {
+            return Promise.resolve(null);
+          },
+        },
+      };
+      view.counterStore = {
+        finishPage: function () {},
+        takeTargetMoved: function () {
+          return false;
+        },
+        takeChangedTargetTextIds: function () {
+          return new Set();
+        },
+        setCurrentSpinePageOffset: function () {},
+        setCurrentSpinePageOffset: function () {},
+      };
+      view.deferredReferencePages = [];
+      view.isInCounterResolveScope = function () {
+        return false;
+      };
+      view.preparePageCountersForRender = function () {
+        return null;
+      };
+      view.makePage = function () {
+        return oldPage;
+      };
+      view.resolvePageTypeForRenderSlot = function () {};
+      view.finishPageContainer = function (item, page, index) {
+        item.pages[index] = page;
+      };
+      view.reportPaginationProgress = function () {};
+      view.maybeRelayoutFollowingPage = function () {
+        return Promise.resolve(true);
+      };
+      view.resolveUnresolvedReferencesForPage = function () {
+        viewItem.pages.pop();
+        viewItem.layoutPositions.pop();
+        return Promise.resolve(survivingPage);
+      };
+      view.markSpineItemCompleteIfReady = jasmine.createSpy();
+
+      view.renderSinglePage(viewItem, { page: 2 }).then(function (result) {
+        expect(result.pageAndPosition.page).toBe(survivingPage);
+        expect(result.pageAndPosition.position.pageIndex).toBe(1);
+        expect(result.nextLayoutPosition).toBeNull();
+        expect(view.markSpineItemCompleteIfReady).toHaveBeenCalledWith(
+          viewItem,
+        );
+        done();
+      });
+    });
+
     it("defers final-page completion while a counter scope is still pushed", function (done) {
       var view = Object.create(adapt_epub.OPFView.prototype);
       var page = {
@@ -1297,6 +1994,8 @@ describe("epub", function () {
             return 0;
           },
           pushPageNumberContext: function () {},
+          removePageFloatLayoutContextOfPreviousLayout: function () {},
+          replacePageFloatLayoutContextOfPreviousLayout: function () {},
           restorePageNumberContextDepth: restorePageNumberContext,
           layoutNextPage: function () {
             return Promise.resolve(null);
@@ -1305,6 +2004,13 @@ describe("epub", function () {
       };
       view.counterStore = {
         finishPage: function () {},
+        takeTargetMoved: function () {
+          return false;
+        },
+        takeChangedTargetTextIds: function () {
+          return new Set();
+        },
+        setCurrentSpinePageOffset: function () {},
       };
       view.deferredReferencePages = [];
       view.isInCounterResolveScope = function () {
@@ -1635,6 +2341,7 @@ describe("epub", function () {
       view.deferredFollowingSpineRelayoutStart = 1;
       view.relayoutingFollowingSpines = false;
       view.relayoutingFollowingSpineStart = null;
+      view.counterStore = { updateFinishedPages: jasmine.createSpy() };
       spyOn(view, "relayoutDeferredFollowingSpines").and.callFake(function () {
         passStarts.push(view.deferredFollowingSpineRelayoutStart);
         view.deferredFollowingSpineRelayoutStart = null;
@@ -1700,6 +2407,7 @@ describe("epub", function () {
         updateTargetCounterNodesInPages: jasmine.createSpy(),
         updateTargetTextNodesInPages: jasmine.createSpy(),
         unresolveReferencesForTargets: function () {},
+        updateFinishedPages: jasmine.createSpy(),
       };
       view.pageSheetSizeTruncator = jasmine.createSpy("pageSheetSizeTruncator");
       view.deferredFollowingSpineRelayoutStart = 1;
@@ -1732,6 +2440,65 @@ describe("epub", function () {
       });
     });
 
+    it("waits for the images of the pages, including those added while waiting", function (done) {
+      var view = Object.create(adapt_epub.OPFView.prototype);
+      var initialResult = { id: "initial" };
+      var continuations = {};
+      var createFetcher = function (name) {
+        var fetcher = new adapt_taskutil.Fetcher(function () {
+          return new Promise(function (resolve) {
+            continuations[name] = { schedule: resolve };
+          });
+        }, name);
+        fetcher.start();
+        return fetcher;
+      };
+      var first = createFetcher("first");
+      // Added to the page while the first image is waited for
+      var second = createFetcher("second");
+      var page = { fetchers: [first] };
+      view.opf = { spine: [{}] };
+      view.spineItems = [{ pages: [page], instance: { pageNumberOffset: 0 } }];
+      view.deferredFollowingSpineRelayoutStart = null;
+      view.renderLock = new adapt_epub.RenderLock();
+      view.pageSheetSizeTruncator = jasmine.createSpy("pageSheetSizeTruncator");
+      spyOn(view, "renderPagesUpto").and.returnValue(
+        Promise.resolve(initialResult),
+      );
+
+      var finished = false;
+      view.renderAllPages().then(function (result) {
+        finished = true;
+        expect(result).toBe(initialResult);
+        expect(first.arrived).toBe(true);
+        expect(second.arrived).toBe(true);
+        expect(view.renderingAllPages).toBe(false);
+        expect(view.pageSheetSizeTruncator).toHaveBeenCalledOnceWith(1);
+        done();
+      });
+      // Let the scheduler run the tasks before each step. If it finished
+      // before an image loaded, the expectations above fail and the test
+      // ends, so the remaining steps are skipped.
+      var later = function (fn) {
+        setTimeout(function () {
+          if (!finished) {
+            fn();
+          }
+        }, 20);
+      };
+      later(function () {
+        expect(view.renderingAllPages).toBe(true);
+        page.fetchers.push(second);
+        continuations.first.schedule("load");
+        later(function () {
+          expect(first.arrived).toBe(true);
+          expect(view.renderingAllPages).toBe(true);
+          expect(view.pageSheetSizeTruncator).not.toHaveBeenCalled();
+          continuations.second.schedule("load");
+        });
+      });
+    });
+
     it("rerenders an invalidated spine through its end after on-demand pagination", function (done) {
       var view = Object.create(adapt_epub.OPFView.prototype);
       var position = {
@@ -1753,6 +2520,7 @@ describe("epub", function () {
         updateTargetCounterNodesInPages: jasmine.createSpy(),
         updateTargetTextNodesInPages: jasmine.createSpy(),
         unresolveReferencesForTargets: function () {},
+        updateFinishedPages: jasmine.createSpy(),
       };
       view.pageSheetSizeTruncator = jasmine.createSpy("pageSheetSizeTruncator");
       view.deferredFollowingSpineRelayoutStart = 1;
@@ -1816,6 +2584,7 @@ describe("epub", function () {
         updateTargetCounterNodesInPages: jasmine.createSpy(),
         updateTargetTextNodesInPages: jasmine.createSpy(),
         unresolveReferencesForTargets: function () {},
+        updateFinishedPages: jasmine.createSpy(),
       };
       view.pageSheetSizeTruncator = jasmine.createSpy("pageSheetSizeTruncator");
       view.deferredFollowingSpineRelayoutStart = 1;
@@ -1909,13 +2678,18 @@ describe("epub", function () {
         // A stale value from an earlier layout of the same container.
         container.setAttribute("data-vivliostyle-page-type", "stale");
         var page = { container: container, spineIndex: 3, pageType: pageType };
-        var viewItem = { pages: [page], item: { spineIndex: 3 } };
+        var viewItem = {
+          pages: [page],
+          item: { spineIndex: 3 },
+          layoutPositions: [{}, { page: 1 }],
+        };
         view.opf = { spine: [{}, {}, {}, {}] };
         view.deferredReferencePages = [];
         view.counterStore = {
           getUnresolvedRefsToPage: function () {
             return [];
           },
+          finishPageAfterLastPage: function () {},
         };
         view.isInCounterResolveScope = function () {
           return false;
@@ -1932,9 +2706,6 @@ describe("epub", function () {
         expect(container.getAttribute("data-vivliostyle-page-type")).toBe(
           "chapter-cover",
         );
-        expect(container.getAttribute("data-vivliostyle-spine-index")).toBe(
-          "3",
-        );
       });
 
       it("has no attribute for the default page type", async function () {
@@ -1947,6 +2718,56 @@ describe("epub", function () {
       });
     });
 
+    it("does not lay out the pages of spine items that are to be laid out again", function (done) {
+      var view = Object.create(adapt_epub.OPFView.prototype);
+      var page = {
+        container: {
+          parentElement: {},
+          setAttribute: function () {},
+          removeAttribute: function () {},
+        },
+        spineIndex: 0,
+      };
+      var viewItem = {
+        pages: [page],
+        item: { spineIndex: 0 },
+        layoutPositions: [{}, { page: 1 }],
+      };
+      var ref = {
+        isResolved: function () {
+          return false;
+        },
+      };
+      view.opf = { spine: [{}, {}] };
+      view.spineItems = [viewItem, null];
+      view.deferredFollowingSpineRelayoutStart = 1;
+      view.counterStore = {
+        getUnresolvedRefsToPage: function () {
+          return [
+            { spineIndex: 0, pageIndex: 0, refs: [ref] },
+            { spineIndex: 1, pageIndex: 0, refs: [ref] },
+          ];
+        },
+        isReferenceTracked: function () {
+          return true;
+        },
+        finishPageAfterLastPage: function () {},
+      };
+      view.isInCounterResolveScope = function () {
+        return false;
+      };
+      spyOn(view, "getPageViewItem").and.returnValue(Promise.resolve(null));
+
+      view
+        .resolveUnresolvedReferencesForPage(viewItem, page, 0, null)
+        .then(function () {
+          // The page in spine item 1 is laid out again with its spine item:
+          // laying out the stale page would record moves of its targets.
+          expect(view.getPageViewItem.calls.allArgs()).toEqual([[0]]);
+          done();
+        });
+    });
+
     it("remembers the cascaded page where a counter scope defers references", function (done) {
       var view = Object.create(adapt_epub.OPFView.prototype);
       var page = {
@@ -1957,7 +2778,11 @@ describe("epub", function () {
         },
         spineIndex: 0,
       };
-      var viewItem = { pages: [page], item: { spineIndex: 0 } };
+      var viewItem = {
+        pages: [page],
+        item: { spineIndex: 0 },
+        layoutPositions: [{}, { page: 1 }],
+      };
       view.deferredReferencePages = [];
       var nextLayoutPosition = { page: 1 };
       var ref = {
@@ -1970,6 +2795,7 @@ describe("epub", function () {
         getUnresolvedRefsToPage: function () {
           return [{ refs: [ref] }];
         },
+        finishPageAfterLastPage: function () {},
       };
       view.isInCounterResolveScope = function () {
         return true;
@@ -2160,13 +2986,58 @@ describe("epub", function () {
         });
     });
 
+    it("uses the surviving final page when reference resolution removes the current page", function (done) {
+      var view = Object.create(adapt_epub.OPFView.prototype);
+      var container = document.createElement("div");
+      document.body.appendChild(container);
+      var surviving = new adapt_vtree.Page(container, container);
+      surviving.spineIndex = 0;
+      var removed = new adapt_vtree.Page(
+        document.createElement("div"),
+        container,
+      );
+      removed.spineIndex = 0;
+      var viewItem = {
+        item: { spineIndex: 0 },
+        pages: [{}, surviving],
+        layoutPositions: [{}, {}],
+      };
+      view.opf = { spine: [{}] };
+      view.counterStore = {
+        getUnresolvedRefsToPage: function () {
+          return [];
+        },
+        finishLastPage: jasmine.createSpy(),
+      };
+      view.isInCounterResolveScope = function () {
+        return false;
+      };
+
+      view
+        .resolveUnresolvedReferencesForPage(viewItem, removed, 2, null)
+        .then(function (result) {
+          expect(result).toBe(surviving);
+          expect(result.isLastPage).toBe(true);
+          expect(container.getAttribute("data-vivliostyle-page-index")).toBe(
+            "1",
+          );
+          expect(view.counterStore.finishLastPage).toHaveBeenCalled();
+          container.remove();
+          done();
+        });
+    });
+
     it("skips references discarded after the resolution worklist was captured", function (done) {
       var view = Object.create(adapt_epub.OPFView.prototype);
       var container = document.createElement("div");
       document.body.appendChild(container);
       var page = new adapt_vtree.Page(container, container);
       page.spineIndex = 0;
-      var viewItem = { item: { spineIndex: 0 }, pages: [page] };
+      var viewItem = {
+        item: { spineIndex: 0 },
+        pages: [page],
+        layoutPositions: [{}, { page: 1 }],
+      };
       var discardedRef = {
         isResolved: function () {
           return false;
@@ -2180,6 +3051,7 @@ describe("epub", function () {
         isReferenceTracked: function () {
           return false;
         },
+        finishPageAfterLastPage: function () {},
       };
       view.isInCounterResolveScope = function () {
         return false;
@@ -2298,7 +3170,16 @@ describe("epub", function () {
     it("reports the initial render fraction against the whole publication, not just the first document", function (done) {
       var view = createFakeView([100, 100, 100]);
       // renderSinglePage() dependencies, stubbed to isolate the collect + report
-      view.counterStore = { finishPage: function () {} };
+      view.counterStore = {
+        finishPage: function () {},
+        takeTargetMoved: function () {
+          return false;
+        },
+        takeChangedTargetTextIds: function () {
+          return new Set();
+        },
+        setCurrentSpinePageOffset: function () {},
+      };
       view.isInCounterResolveScope = function () {
         return false;
       };
@@ -2316,9 +3197,12 @@ describe("epub", function () {
         };
       };
       view.resolvePageTypeForRenderSlot = function () {};
-      view.finishPageContainer = function () {};
-      view.maybeRelayoutFollowingPage = function () {
-        return Promise.resolve();
+      view.finishPageContainer = function (item, page, index) {
+        item.pages[index] = page;
+      };
+      view.maybeRelayoutFollowingPage = function (item, nextPosition) {
+        item.layoutPositions[nextPosition.page] = nextPosition;
+        return Promise.resolve(true);
       };
       view.resolveUnresolvedReferencesForPage = function (viewItem, page) {
         return Promise.resolve(page);
@@ -2326,10 +3210,15 @@ describe("epub", function () {
 
       var viewItem = createFakeViewItem(view, 0, 100);
       view.spineItems[0] = viewItem;
+      viewItem.layoutPositions = [null];
       viewItem.instance.getPageNumberContextDepth = function () {
         return 0;
       };
       viewItem.instance.pushPageNumberContext = function () {};
+      viewItem.instance.removePageFloatLayoutContextOfPreviousLayout =
+        function () {};
+      viewItem.instance.replacePageFloatLayoutContextOfPreviousLayout =
+        function () {};
       viewItem.instance.restorePageNumberContextDepth = function () {};
       // A page finished at the half of the first document
       viewItem.instance.getPosition = function () {
@@ -2358,7 +3247,16 @@ describe("epub", function () {
           });
         },
       };
-      view.counterStore = { finishPage: function () {} };
+      view.counterStore = {
+        finishPage: function () {},
+        setCurrentSpinePageOffset: function () {},
+        takeTargetMoved: function () {
+          return false;
+        },
+        takeChangedTargetTextIds: function () {
+          return new Set();
+        },
+      };
       view.isInCounterResolveScope = function () {
         return false;
       };
@@ -2386,11 +3284,16 @@ describe("epub", function () {
       };
 
       var viewItem = createFakeViewItem(view, 0, 100);
+      viewItem.layoutPositions = [];
       view.spineItems[0] = viewItem;
       viewItem.instance.getPageNumberContextDepth = function () {
         return 0;
       };
       viewItem.instance.pushPageNumberContext = function () {};
+      viewItem.instance.removePageFloatLayoutContextOfPreviousLayout =
+        function () {};
+      viewItem.instance.replacePageFloatLayoutContextOfPreviousLayout =
+        function () {};
       viewItem.instance.restorePageNumberContextDepth = function () {};
       viewItem.instance.getPosition = function () {
         return 50;
@@ -2406,6 +3309,93 @@ describe("epub", function () {
       resolveContent();
       await rendered;
       expect(events).toEqual(["content loaded", "page hidden"]);
+    });
+  });
+
+  describe("built-in style sheets", function () {
+    it("are identified by their URLs, not their text, in the style cache key", function (done) {
+      var store = new adapt_epub.EPUBDocStore();
+      var docUrl = "https://example.com/book/chapter1.html";
+      var doc = new DOMParser().parseFromString(
+        "<html xmlns='http://www.w3.org/1999/xhtml'><head><style>p{color:red}</style></head><body><p>x</p></body></html>",
+        "application/xhtml+xml",
+      );
+
+      store.addDocument(docUrl, doc).then(function () {
+        var style = store.styleByDocURL[docUrl];
+        var key = Object.keys(store.styleByKey).find(function (key) {
+          return store.styleByKey[key] === style;
+        });
+        expect(key).toContain(
+          adapt_base.builtinResourceBaseURL + "user-agent-base.css",
+        );
+        expect(key).not.toContain("@counter-style");
+        expect(key).toContain("p{color:red}");
+        done();
+      });
+    });
+  });
+
+  describe("built-in user-agent.xml", function () {
+    var preprocessHook;
+
+    beforeEach(function () {
+      preprocessHook = jasmine.createSpy("preprocessHook");
+      vivliostyle_plugin.registerHook(
+        vivliostyle_plugin.HOOKS.PREPROCESS_SINGLE_DOCUMENT,
+        preprocessHook,
+      );
+    });
+
+    afterEach(function () {
+      vivliostyle_plugin.removeHook(
+        vivliostyle_plugin.HOOKS.PREPROCESS_SINGLE_DOCUMENT,
+        preprocessHook,
+      );
+    });
+
+    it("is created from the embedded source without fetch() or document processing", function (done) {
+      // fetch() would be blocked by a Content-Security-Policy, and the
+      // templates are not a document that plugins or style sheets given to
+      // the viewer apply to.
+      spyOn(window, "fetch").and.callThrough();
+      var viewerCss = "data:text/css,div%7Bmargin:1em%7D";
+      var store = new adapt_epub.EPUBDocStore([{ url: viewerCss }]);
+      store.triggerSingleDocumentPreprocessing = true;
+      var url = adapt_base.userAgentXmlURL;
+
+      // Two loads in concurrent tasks share one fetcher.
+      var results = [];
+      var check = function () {
+        if (results.length < 2) {
+          return;
+        }
+        var xmldoc = results[0];
+        expect(window.fetch).not.toHaveBeenCalled();
+        expect(preprocessHook).not.toHaveBeenCalled();
+        expect(results[1]).toBe(xmldoc);
+        expect(store.fetch(url)).toBeNull();
+        expect(xmldoc.url).toBe(url);
+        expect(store.get(url + "#footnote")).toBe(xmldoc);
+        expect(xmldoc.getElement(url + "#footnote")).not.toBeNull();
+        expect(xmldoc.getElement(url + "#table-cell")).not.toBeNull();
+
+        var style = store.getStyleForDoc(xmldoc);
+        expect(style).toBeDefined();
+        var key = Object.keys(store.styleByKey).find(function (key) {
+          return store.styleByKey[key] === style;
+        });
+        expect(key).toContain(url);
+        expect(key).not.toContain(viewerCss);
+        expect(key).not.toContain("user-agent-base.css");
+        done();
+      };
+      ["#footnote", "#table-cell"].forEach(function (fragment) {
+        store.load(url + fragment).then(function (xmldoc) {
+          results.push(xmldoc);
+          check();
+        });
+      });
     });
   });
 });

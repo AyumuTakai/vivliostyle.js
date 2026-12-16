@@ -26,7 +26,7 @@ Vivliostyle は現在、以下の各 CSS 機能（[値](#値)、[セレクタ](#
   - `string`、`raw-string`、`url`、`number`、単位型、およびサポートされる CSS 値型を指定する `type(<...>)` 構文をサポートします。[PR #1975](https://github.com/vivliostyle/vivliostyle.js/pull/1975) を参照
   - 型と単位の値は、`attr()` を使用するプロパティに対して検証されます。
 - [相互参照: `target-counter()`, `target-counters()` and `target-text()`](https://www.w3.org/TR/css-content-3/#cross-references)
-  - `content` プロパティの値としてのみサポートします。
+  - `content` および `bookmark-label` プロパティの値としてのみサポートします。
 - [`string()` 関数（名前付き文字列）](https://www.w3.org/TR/css-content-3/#string-function)
 - [`content()` 関数](https://www.w3.org/TR/css-content-3/#content-function)
 - [`running()` 関数（ランニング要素）](https://www.w3.org/TR/css-gcpm-3/#running-syntax)
@@ -121,6 +121,7 @@ Vivliostyle は現在、以下の各 CSS 機能（[値](#値)、[セレクタ](#
 - [`::footnote-marker` 擬似要素](https://www.w3.org/TR/css-gcpm-3/#the-footnote-marker)
   - [`list-style-position: outside`](https://www.w3.org/TR/css-gcpm-3/#footnote-marker-property) をサポートし、リストマーカーのようにマーカーを脚注本文の外側に配置できます。[PR #1706](https://github.com/vivliostyle/vivliostyle.js/pull/1706) を参照
   - `role="doc-noteref"` / `role="doc-footnote"` または `epub:type="noteref"` / `epub:type="footnote"` で識別されるセマンティック脚注にも対応します。[PR #1887](https://github.com/vivliostyle/vivliostyle.js/pull/1887) を参照
+  - `::footnote-call` と脚注参照（`role="doc-noteref"` または `epub:type="noteref"`。`<sup>` を伴うものも含む）のデフォルトスタイルには [`white-space-trim: discard-before`](#css-text-4) と [`wrap-before: avoid-line`](#css-text-4) が含まれます。これにより、脚注合印の前の空白は除去され、脚注合印は行頭に来ません。空白を残す場合や合印の前での改行を許す場合は、`white-space-trim: none` または `wrap-before: auto` を指定してください。
 
 #### サポートされていないセレクタ
 
@@ -309,7 +310,8 @@ Vivliostyle は現在、以下の各 CSS 機能（[値](#値)、[セレクタ](#
 - [page-break-inside](https://www.w3.org/TR/CSS2/page.html#propdef-page-break-inside)
 - [position](https://www.w3.org/TR/CSS2/visuren.html#propdef-position)
 - [quotes](https://www.w3.org/TR/CSS2/generate.html#propdef-quotes)
-  - 注: `@page` ルール内ではサポートされません。[Issue #43](https://github.com/vivliostyle/vivliostyle.js/issues/43)
+  - `@page` ルール内とページマージンボックスでもサポートします。[PR #2290](https://github.com/vivliostyle/vivliostyle.js/pull/2290) を参照
+  - `auto` は内容の言語に応じた引用符ではなく、デフォルトの引用符を使用します。
 - [right](https://www.w3.org/TR/CSS2/visuren.html#propdef-right)
 - [table-layout](https://www.w3.org/TR/CSS2/tables.html#propdef-table-layout)
 - [text-align](https://www.w3.org/TR/CSS2/text.html#propdef-text-align)
@@ -335,6 +337,9 @@ Vivliostyle は現在、以下の各 CSS 機能（[値](#値)、[セレクタ](#
   - ページセレクタのない `@page` ルール内で指定した場合にのみ有効
 - [size](https://www.w3.org/TR/css-page-3/#page-size-prop)
   - 必須値すべてと、提案値 `A0`–`A10`、`B0`–`B10`、`C0`–`C10`、`JIS-B0`–`JIS-B10` をサポートします。[PR #713](https://github.com/vivliostyle/vivliostyle.js/pull/713) を参照
+  - 異なるページサイズが混在する場合、Chromium は各ページに指定されたサイズで印刷します。Firefox は同じサイズの用紙を各ページの向きに合わせて回転して印刷します。[PR #2292](https://github.com/vivliostyle/vivliostyle.js/pull/2292) を参照
+- [page-orientation](https://drafts.csswg.org/css-page-3/#page-orientation-prop)
+  - `upright`、`rotate-left`、`rotate-right` をサポートします。Chromium と Firefox では、レイアウト後に印刷出力でページを回転します。ビューアでは回転せずに表示します。[PR #2292](https://github.com/vivliostyle/vivliostyle.js/pull/2292) を参照
 - crop-offset
   - トリムサイズの端から出力ページメディアサイズの端までの距離を指定します
   - このプロパティはまだ標準化されていません。[Issue #913](https://github.com/vivliostyle/vivliostyle.js/issues/913) を参照
@@ -361,6 +366,14 @@ Vivliostyle は現在、以下の各 CSS 機能（[値](#値)、[セレクタ](#
 - [CSS Generated Content for Paged Media (GCPM) 3 のアットルール](#css-generated-content-for-paged-media-gcpm-3)
 - [値 - 相互参照・string()・content()・running()・element()・leader() 関数](#値)
 
+### [CSS Generated Content 3](https://www.w3.org/TR/css-content-3/)
+
+- [bookmark-level、bookmark-label、bookmark-state（ブックマーク）](https://www.w3.org/TR/css-content-3/#bookmark-generation)
+  - ブックマークから目次を生成し、ビューアの目次ボックスに表示するとともに `getTOC()` で返します。Vivliostyle CLI はこれを PDF のしおり（ブックマーク）の生成に使用します。[PR #2258](https://github.com/vivliostyle/vivliostyle.js/pull/2258) を参照
+  - EPUB のパッケージ文書または出版物マニフェストでナビゲーション文書が指定されている場合は、CSS のブックマークよりもそちらが優先されます。
+  - `bookmark-state` は目次ボックスで項目を最初に展開して表示するかどうかを指定し、`getTOC()` が返す項目の `state` にもなります。
+  - 注意: `::before` および `::after` 疑似要素のブックマークはサポートしていません。`bookmark-label` の中の相互参照は、参照先がまだレイアウトされていない場合は `??` と表示されます。
+
 ### [CSS Fragmentation 3](https://www.w3.org/TR/css-break-3/)
 
 - [break-after](https://www.w3.org/TR/css-break-3/#propdef-break-after)
@@ -379,12 +392,12 @@ Vivliostyle は現在、以下の各 CSS 機能（[値](#値)、[セレクタ](#
 ### [CSS Page Floats](https://drafts.csswg.org/css-page-floats/)
 
 - [clear](https://drafts.csswg.org/css-page-floats/#propdef-clear)
-  - [`none`、`inline-start`、`inline-end`、`block-start`、`block-end`、`left`、`right`、`top`、`bottom`、`both`、`all`、`same`](https://drafts.csswg.org/css-page-floats/#propdef-clear) 値をサポートします。
+  - `none`、`inline-start`、`inline-end`、`block-start`、`block-end`、`left`、`right`、`top`、`bottom`、`both`、`all`、`same`、`page`、`column`、`region` 値をサポートします。
   - ブロックレベルボックス（ページフロート以外）に `all` を指定すると、ドキュメント順序でこのボックスより前にアンカーがある block-start / block-end ページフロートの後にボックスの block-start 辺が来るように下げられます。
   - ページフロートに `clear` 値を指定すると、先行のページフロートの後に配置されます。
   - `same` 値は、そのページフロートがフロートしている方向と同じ方向を意味します。
   - `float: snap-block` のページフロートが block-start 端に配置されるところが、`clear` 値によりその配置が禁止される場合、フロートは代わりに block-end 側に配置されます（`clear` 値がその配置も禁止しない場合）。
-  - `page`、`column`、`region` 値は、先行のページフロートが `clear` プロパティを持つ要素（ページフロート、通常フロート、またはブロックレベルボックス）を含むページ/カラム/リージョンの前に配置されることを保証します。
+  - `page`、`column`、`region` 値は、先行のページフロートが `clear` プロパティを持つ要素（ページフロート、通常フロート、またはブロックレベルボックス）を含むページ/カラム/リージョンの前に配置されることを保証します。これらの値は、現在の CSS Page Floats 草案に対する拡張としてサポートしています。[Issue #1551](https://github.com/vivliostyle/vivliostyle.js/issues/1551) を参照してください。
 - [float](https://drafts.csswg.org/css-page-floats/#propdef-float)
   - [`block-start`、`block-end`、`inline-start`、`inline-end`、`snap-block`、`left`、`right`、`top`、`bottom`、`none`](https://drafts.csswg.org/css-page-floats/#propdef-float) 値をサポートします。
   - 複数のキーワードを組み合わせた値をサポートします。例:
@@ -493,17 +506,31 @@ Vivliostyle は現在、以下の各 CSS 機能（[値](#値)、[セレクタ](#
 - [text-align-last](https://www.w3.org/TR/css-text-3/#text-align-last-property)
   - 注: CSS Text 3 では `text-align` プロパティはショートハンドですが、Vivliostyle では引き続き CSS 2.1 で定義されたスタンドアロンのプロパティとして扱っています。
 - [white-space](https://www.w3.org/TR/css-text-3/#white-space-property)
+  - CSS Text 4 では `white-space` は `white-space-collapse`、`text-wrap-mode`、`white-space-trim` のショートハンドであり、そのように展開されます。
 - [word-break](https://www.w3.org/TR/css-text-3/#word-break-property)
 
 ### [CSS Text 4](https://www.w3.org/TR/css-text-4/)
 
 - [text-autospace](https://www.w3.org/TR/css-text-4/#text-autospace-property)
   - サポート値: `normal | no-autospace | [ ideograph-alpha || ideograph-numeric ] | auto`
+  - ブラウザがその値をサポートしている場合は、要素内のテキストにブラウザ本来の `text-autospace` を使用します。それ以外の場合と、ブラウザによって挙動が異なる要素境界では、Vivliostyle 独自の実装を使用します。要素境界の間隔は、CSS Text 4 の定義どおり、境界を含む最も内側の要素で決まります。[Issue #2151](https://github.com/vivliostyle/vivliostyle.js/issues/2151) を参照
+  - SVG では、`text-autospace` と `text-spacing-trim` はブラウザの既定値になります。
 - [text-spacing-trim](https://www.w3.org/TR/css-text-4/#text-spacing-trim-property)
-  - 値: `space-all | normal | space-first | trim-start | trim-both | auto`
+  - 値: `space-all | normal | space-first | trim-start | trim-both | trim-all | auto`
+  - ブラウザがサポートしていて（現在は Chromium）、インライン整形文脈内のすべての約物を使用フォントで詰められる場合は、ブラウザ本来の `text-spacing-trim` を使用します。`trim-both` で行末の全角の閉じ約物を半角にする処理や `hanging-punctuation` など、ブラウザが提供しない処理には Vivliostyle 独自の実装を併用します。それ以外の場合は、そのインライン整形文脈全体で Vivliostyle 独自の実装を使用します。[Issue #2151](https://github.com/vivliostyle/vivliostyle.js/issues/2151) を参照
+  - `trim-all` はブラウザがサポートしていないため、常に Vivliostyle 独自の実装で処理します。全角のコロン類（`：；`）は簡体字中国語以外では全角の中点類として扱い、全角の句読点類（`、。，．`）は繁体字中国語でのみ全角の中点類として扱います。[Issue #2214](https://github.com/vivliostyle/vivliostyle.js/issues/2214) を参照
+  - 縦書きでは、日本語の全角コロン（`：`）以外の全角のコロン類は通常は回転しないため、Vivliostyle 独自の実装では詰めません。ただし、テキストを横倒しにした場合（`text-orientation: sideways` など）は詰めます。
 - [text-spacing](https://www.w3.org/TR/css-text-4/#text-spacing-property)
   - 値: `normal | none | auto | [<autospace> || <spacing-trim>]`
   - 注: `text-autospace` と `text-spacing-trim` プロパティをまとめて設定するショートハンドプロパティです。[PR #1142](https://github.com/vivliostyle/vivliostyle.js/pull/1142) を参照
+- [white-space-trim](https://www.w3.org/TR/css-text-4/#white-space-trim)
+  - 値 `none | discard-before || discard-after || discard-inner` をサポートします。[Issue #2396](https://github.com/vivliostyle/vivliostyle.js/issues/2396) を参照
+- [wrap-before, wrap-after](https://www.w3.org/TR/css-text-4/#wrap-before)
+  - 値: `auto | avoid | avoid-line | avoid-flex | line | flex`
+  - ブラウザがこれらのプロパティをサポートしていない場合、アトミックでないインラインボックス（`display: inline`、`avoid` と `avoid-line` は `display: ruby` も）の `avoid`、`avoid-line`、`line` を Vivliostyle 独自の実装で処理します。`avoid` と `avoid-line` はボックスの先頭または末尾に U+2060 WORD JOINER を入れ、`line` はボックスの前または後で強制改行します（行頭では空行を作りません）。`avoid-flex` と `flex` はブラウザがサポートしている場合のみ有効で、ブラウザに任せます。[Issue #2397](https://github.com/vivliostyle/vivliostyle.js/issues/2397) を参照
+  - たとえば `::footnote-call { wrap-before: avoid-line; }` で、脚注合印が行頭に来ないようにできます。これは脚注合印のデフォルトスタイルに含まれています（[`::footnote-call`](#css-generated-content-for-paged-media-gcpm-3) を参照）。
+  - WORD JOINER と同様に、改行を避ける境界には `text-autospace` が適用されませんが、隣接する約物は `text-spacing-trim` で詰められます。また、ブラウザはスペースの後では WORD JOINER の前でも改行するため、ボックスに隣接するスペースでは改行することがあります。`inherit` キーワードは `auto` として扱います。
+  - `line` の強制改行はボックスの内側に入るため、ボックスの行頭側（`wrap-before`）または行末側（`wrap-after`）のマージン、ボーダー、パディングは改行の反対側に残り、ブロックの先頭または末尾ではそれだけで 1 行になります。
 
 ### [CSS Text Decoration 3](https://www.w3.org/TR/css-text-decor-3/)
 
@@ -565,7 +592,8 @@ Vivliostyle は CSS マルチカラムレイアウトをサポートしていま
 - [text-combine-upright](https://www.w3.org/TR/css-writing-modes-3/#propdef-text-combine-upright)
 - [text-orientation](https://www.w3.org/TR/css-writing-modes-3/#propdef-text-orientation)
 - [unicode-bidi](https://www.w3.org/TR/css-writing-modes-3/#propdef-unicode-bidi)
-- [writing-mode](https://www.w3.org/TR/css-writing-modes-3/#propdef-writing-mode)
+- [writing-mode](https://www.w3.org/TR/css-writing-modes-4/#propdef-writing-mode)
+  - `horizontal-tb`、`vertical-rl`、`vertical-lr`、`sideways-rl`、`sideways-lr` をサポートします。
 
 ### [CSS Flexible Box 1](https://www.w3.org/TR/css-flexbox-1/)
 

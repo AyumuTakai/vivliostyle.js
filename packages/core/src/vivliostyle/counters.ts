@@ -55,6 +55,22 @@ function decodeCssString(s: string): string {
 }
 
 /**
+ * The text content of a node, without the hyphens written where its lines
+ * are broken across pages or columns (Issue #2329).
+ */
+function getSourceTextContent(node: Node): string {
+  let text = "";
+  const walker = node.ownerDocument.createTreeWalker(
+    node,
+    NodeFilter.SHOW_TEXT,
+  );
+  while (walker.nextNode()) {
+    text += Vtree.getSourceText(walker.currentNode as Text);
+  }
+  return text;
+}
+
+/**
  * Extract text content from an element for a specific pseudo-element.
  * @param element The DOM element to extract text from
  * @param pseudoElement The pseudo-element type: "content", "before", "after" or "marker"
@@ -66,17 +82,14 @@ function extractPseudoElementText(
 ): string {
   if (pseudoElement === "content") {
     // Get main content (excluding ::before and ::after)
-    const clone = element.cloneNode(true) as Element;
-    const pseudos = clone.querySelectorAll("[data-adapt-pseudo]");
-    pseudos.forEach((pseudo) => pseudo.remove());
-    return clone.textContent || "";
+    return extractFragmentsContentText([element]);
   } else if (pseudoElement === "marker") {
     // First check for traditional marker span (e.g., footnote-marker inside)
     const pseudoElem = element.querySelector(
       `[data-adapt-pseudo="marker"], [data-adapt-pseudo="footnote-marker"]`,
     );
     if (pseudoElem) {
-      return pseudoElem.textContent || "";
+      return getSourceTextContent(pseudoElem);
     }
     // Native ::marker: read from --viv-marker-content CSS custom property.
     // The property is always set as an inline style on the element itself
@@ -104,8 +117,114 @@ function extractPseudoElementText(
     const pseudoElem = element.querySelector(
       `[data-adapt-pseudo="${pseudoElement}"]`,
     );
-    return pseudoElem ? pseudoElem.textContent || "" : "";
+    return pseudoElem ? getSourceTextContent(pseudoElem) : "";
   }
+}
+
+/**
+ * The text of an element for target-text(), by pseudo-element.
+ */
+function extractTargetText(element: Element): {
+  [pseudoElement: string]: string;
+} {
+  return {
+    content: extractPseudoElementText(element, "content"),
+    before: extractPseudoElementText(element, "before"),
+    after: extractPseudoElementText(element, "after"),
+    marker: extractPseudoElementText(element, "marker"),
+  };
+}
+
+/**
+ * The content text of an element split into fragments, excluding the text of
+ * pseudo-elements. The copies of repeated elements, e.g. table headers and
+ * footers repeated on each page, are taken once: a header from the first
+ * fragment that has it, and a footer from the last one (Issue #2311). The
+ * hyphen written at the end of a fragment broken in a word is not taken
+ * (Issue #2329).
+ */
+function extractFragmentsContentText(
+  fragments: Element[],
+  withoutFooters = false,
+): string {
+  const pieces: { text: string; repeated?: string; footer?: boolean }[] = [];
+  const walk = (node: Node, piece: { text: string } | null) => {
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        const text = Vtree.getSourceText(child as Text);
+        if (piece) {
+          piece.text += text;
+        } else {
+          pieces.push({ text });
+        }
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        const elem = child as Element;
+        if (elem.hasAttribute("data-adapt-pseudo")) {
+          continue;
+        }
+        const repeated =
+          !piece && elem.hasAttribute("data-adapt-spec")
+            ? elem.getAttribute(Base.ELEMENT_OFFSET_ATTR)
+            : null;
+        if (repeated) {
+          const repeatedPiece = {
+            text: "",
+            repeated,
+            footer:
+              elem.localName === "tfoot" ||
+              (elem as HTMLElement).style?.display === "table-footer-group",
+          };
+          pieces.push(repeatedPiece);
+          walk(elem, repeatedPiece);
+        } else {
+          walk(elem, piece);
+        }
+      }
+    }
+  };
+  for (const fragment of fragments) {
+    walk(fragment, null);
+  }
+  const kept = new Map<string, number>();
+  pieces.forEach((piece, index) => {
+    if (piece.repeated && (piece.footer || !kept.has(piece.repeated))) {
+      kept.set(piece.repeated, index);
+    }
+  });
+  return pieces
+    .filter(
+      (piece, index) =>
+        !piece.repeated ||
+        (kept.get(piece.repeated) === index &&
+          !(withoutFooters && piece.footer)),
+    )
+    .map((piece) => piece.text)
+    .join("");
+}
+
+/**
+ * The text of the ::before or ::after pseudo-element of an element itself (not
+ * of a descendant), or null if it has none in this fragment.
+ */
+function getOwnPseudoElementText(
+  element: Element,
+  pseudoElement: "before" | "after",
+): string | null {
+  for (const child of element.children) {
+    if (child.getAttribute("data-adapt-pseudo") === pseudoElement) {
+      return getSourceTextContent(child);
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether a fragment of a box (block or inline) continues from a fragment on
+ * an earlier page or column, or into one on a later page or column.
+ */
+function isBoxBrokenAt(element: Element, edge: "start" | "end"): boolean {
+  const flags = (element.getAttribute("data-viv-box-break") ?? "").split(/\s+/);
+  return flags.includes(`block-${edge}`) || flags.includes(`inline-${edge}`);
 }
 
 /**
@@ -199,6 +318,35 @@ type NamedRunningValues = {
 type NamedStringNative = Exprs.Native & {
   getContentList?: () => Css.Val | null;
 };
+
+/**
+ * The range of element offsets of a page, for the assignments of running
+ * values on it. A blank page has the offset before the next page's start.
+ * A page that has no element from its start offset on, e.g. only page floats
+ * and footnotes deferred from earlier pages, has an empty range (`lastOffset`
+ * < `startOffset`): the element at its start offset is laid out on a later
+ * page. (Issue #2375)
+ */
+function getPageOffsetRange(page: Vtree.Page): {
+  startOffset: number;
+  lastOffset: number;
+} {
+  if (page.isBlankPage) {
+    return { startOffset: page.offset - 1, lastOffset: page.offset - 1 };
+  }
+  const startOffset = page.offset;
+  const lastElementOffset = Math.max(
+    -1,
+    ...Array.from(
+      page.container.querySelectorAll(`[${Base.ELEMENT_OFFSET_ATTR}]`),
+    ).map((e) => parseInt(e.getAttribute(Base.ELEMENT_OFFSET_ATTR), 10)),
+  );
+  return {
+    startOffset,
+    lastOffset:
+      lastElementOffset >= startOffset ? lastElementOffset : startOffset - 1,
+  };
+}
 
 class CounterResolver implements CssCascade.CounterResolver {
   styler: CssStyler.Styler | null = null;
@@ -301,102 +449,39 @@ class CounterResolver implements CssCascade.CounterResolver {
     return targetCounters || null;
   }
 
-  /**
-   * Returns page-based counter values for an element with the specified ID.
-   * Returns null if the element has not been laid out yet.
-   * @param transformedId ID transformed by DocumentURLTransformer to handle a
-   *     reference across multiple source documents
-   */
   private getTargetPageCounters(
     transformedId: string,
   ): CssCascade.CounterValues | null {
-    if (this.counterStore.currentPage.elementsById[transformedId]) {
-      return this.counterStore.currentPageCounters;
-    } else {
-      return this.counterStore.pageCountersById[transformedId] || null;
-    }
+    return this.counterStore.getTargetPageCounters(transformedId);
   }
 
-  /**
-   * Returns document counter snapshot at the start of the page where the
-   * target element was laid out. Returns null if the element has not been
-   * laid out yet.
-   */
   private getTargetPageDocCounters(
     transformedId: string,
   ): CssCascade.CounterValues | null {
-    if (this.counterStore.currentPage.elementsById[transformedId]) {
-      return this.counterStore.currentPageDocCounters;
-    } else {
-      return this.counterStore.pageDocCountersById[transformedId] || null;
-    }
+    return this.counterStore.getTargetPageDocCounters(transformedId);
   }
 
-  /**
-   * Adjust element counter values for cross-scope page-controlled counters.
-   * The page counter operates at the outermost scope, so only the first
-   * (outermost) counter value is adjusted. Returns the adjusted array.
-   */
   private adjustCountersForCrossScope(
     name: string,
     elementCounters: number[],
     pageCounters: CssCascade.CounterValues | null,
     docStartCounters: CssCascade.CounterValues | null,
+    transformedId: string,
   ): number[] {
-    if (!this.counterStore.isPageControlledCounter(name) || !pageCounters) {
-      return elementCounters;
-    }
-    const pageVals = pageCounters[name] || [];
-    const pageVal = pageVals.length ? pageVals.at(-1) : 0;
-    const docStartVals = docStartCounters?.[name] || [];
-    const docStartVal = docStartVals.length ? docStartVals[0] : 0;
-    if (!elementCounters.length) {
-      return [pageVal];
-    }
-    const adjustedFirst = pageVal + (elementCounters[0] - docStartVal);
-    return [adjustedFirst, ...elementCounters.slice(1)];
+    return this.counterStore.adjustCountersForCrossScope(
+      name,
+      elementCounters,
+      pageCounters,
+      docStartCounters,
+      this.counterStore.getTargetPageControlledCounterNames(transformedId),
+    );
   }
 
-  /**
-   * Returns page-based text content for an element with the specified ID.
-   * Returns null if the element has not been laid out yet.
-   * @param transformedId ID transformed by DocumentURLTransformer to handle a
-   *     reference across multiple source documents
-   * @param pseudoElement Pseudo-element to extract text from (content, before, after, first-letter, marker)
-   */
   private getTargetPageText(
     transformedId: string,
     pseudoElement: string,
   ): string | null {
-    if (this.counterStore.currentPage.elementsById[transformedId]) {
-      // Element is on current page - extract text for specific pseudo-element
-      const elements =
-        this.counterStore.currentPage.elementsById[transformedId];
-      if (elements && elements.length > 0) {
-        const element = elements[0];
-
-        if (
-          pseudoElement === "before" ||
-          pseudoElement === "after" ||
-          pseudoElement === "marker"
-        ) {
-          return extractPseudoElementText(element, pseudoElement);
-        }
-        // For content and other pseudo-elements, fall back to content (excluding ::before and ::after)
-        return extractPseudoElementText(element, "content");
-      }
-      return "";
-    } else {
-      // Check if the ID exists in pageTextById
-      // Need to distinguish between "not yet laid out" (undefined) and "empty text" ("")
-      if (transformedId in this.counterStore.pageTextById) {
-        const textMap = this.counterStore.pageTextById[transformedId];
-        return textMap[pseudoElement] !== undefined
-          ? textMap[pseudoElement]
-          : textMap["content"] || "";
-      }
-      return null;
-    }
+    return this.counterStore.getTargetPageText(transformedId, pseudoElement);
   }
 
   /** @override */
@@ -430,6 +515,7 @@ class CounterResolver implements CssCascade.CounterResolver {
               countersOfName,
               pageCounters,
               docStartCounters,
+              transformedId,
             );
             if (pageCounters) {
               this.counterStore.resolveReference(transformedId);
@@ -485,7 +571,7 @@ class CounterResolver implements CssCascade.CounterResolver {
   ): Exprs.Val {
     const id = this.getFragment(url);
     const transformedId = this.getTransformedId(url);
-    return new Exprs.Native(
+    const expr = new Exprs.Native(
       this.pageScope,
       () => {
         const pageCounters = this.getTargetPageCounters(transformedId);
@@ -509,6 +595,7 @@ class CounterResolver implements CssCascade.CounterResolver {
             elementCountersOfName,
             pageCounters,
             docStartCounters,
+            transformedId,
           );
           if (adjusted.length) {
             return format(adjusted);
@@ -520,6 +607,8 @@ class CounterResolver implements CssCascade.CounterResolver {
       },
       `target-counters-${name}-of-${url}`,
     );
+    this.counterStore.targetValueExprs.push(expr);
+    return expr;
   }
 
   /** @override */
@@ -593,6 +682,7 @@ class CounterResolver implements CssCascade.CounterResolver {
     // nodes instead of a frozen string (Issue #1997).
     (native as NamedStringNative).getContentList = () =>
       this.getRunningContentList(name, retrievePosition);
+    this.counterStore.runningValueExprs.push(native);
     return native;
   }
 
@@ -601,11 +691,13 @@ class CounterResolver implements CssCascade.CounterResolver {
    * https://drafts.csswg.org/css-gcpm-3/#running-elements
    */
   getRunningElementVal(name: string, retrievePosition: string): Exprs.Val {
-    return new Exprs.Native(
+    const native = new Exprs.Native(
       this.pageScope,
       () => this.getRunningValue(this.runningElements, name, retrievePosition),
       `running-element-${retrievePosition}-${name}`,
     );
+    this.counterStore.runningValueExprs.push(native);
+    return native;
   }
 
   private getRunningValue(
@@ -679,8 +771,11 @@ class CounterResolver implements CssCascade.CounterResolver {
           const format =
             store.getPageCounterFormat(ex) ||
             ((arr: number[]) => (arr.length ? String(arr.at(-1)) : ""));
+          // The assignment element is in the same spine item as the current
+          // page, whose margin boxes use this named string.
           const patchExpr = store.getOrCreateNamedStringPageCounterExpr(
             this.pageScope,
+            store.currentPage.spineIndex,
             offset,
             counterName,
             format,
@@ -748,19 +843,8 @@ class CounterResolver implements CssCascade.CounterResolver {
     if (!currentPage) {
       return { value: "", offset: -1 };
     }
-    const pageStartOffset = currentPage.isBlankPage
-      ? currentPage.offset - 1
-      : currentPage.offset;
-    const pageLastOffset = currentPage.isBlankPage
-      ? pageStartOffset
-      : Math.max(
-          pageStartOffset,
-          ...Array.from(
-            currentPage.container.querySelectorAll(
-              `[${Base.ELEMENT_OFFSET_ATTR}]`,
-            ),
-          ).map((e) => parseInt(e.getAttribute(Base.ELEMENT_OFFSET_ATTR), 10)),
-        );
+    const { startOffset: pageStartOffset, lastOffset: pageLastOffset } =
+      getPageOffsetRange(currentPage);
 
     let firstOffset = -1;
     let startOffset = -1;
@@ -881,15 +965,112 @@ class CounterResolver implements CssCascade.CounterResolver {
       (this.runningElements[name] = Object.create(null));
     values[elementOffset] = String(elementOffset);
   }
+
+  /** @override */
+  setBookmark(
+    element: Element,
+    elementOffset: number,
+    level: number,
+    label: string,
+    closed: boolean,
+  ): void {
+    if (Base.isTocBoxURL(this.baseURL)) {
+      return;
+    }
+    let id = element.getAttribute("id");
+    if (!id) {
+      // The bookmark needs a link target. Generate an id before the view of
+      // the element is created, so that the view gets the transformed id
+      // anchor used for navigation and for PDF destinations. The id is not
+      // set on the source element, so that it does not affect selector
+      // matching.
+      id = Base.getGeneratedId(element);
+      if (!id) {
+        // Avoid an id or name already used in the document.
+        const doc = element.ownerDocument;
+        const baseId = `${Base.bookmarkIdPrefix}${elementOffset}`;
+        id = baseId;
+        for (
+          let i = 1;
+          doc.querySelector(`[id="${id}"], [name="${id}"]`);
+          i++
+        ) {
+          id = `${baseId}-${i}`;
+        }
+        Base.setGeneratedId(element, id);
+      }
+    }
+    this.counterStore.setBookmark(this.baseURL, {
+      offset: elementOffset,
+      level,
+      label,
+      closed,
+      id,
+    });
+  }
 }
 
+/**
+ * A bookmark generated by the CSS bookmark-level, bookmark-label and
+ * bookmark-state properties.
+ * https://drafts.csswg.org/css-content-3/#bookmark-generation
+ */
+export type Bookmark = {
+  /** Offset of the element in its document */
+  offset: number;
+  /** bookmark-level value (1 or greater) */
+  level: number;
+  /** bookmark-label value as plain text */
+  label: string;
+  /** true if bookmark-state is closed */
+  closed: boolean;
+  /** id of the element */
+  id: string;
+};
+
 export class CounterStore {
+  /**
+   * Bookmarks of each document (keyed by document URL), in document order.
+   */
+  bookmarksByDocURL: { [docURL: string]: Bookmark[] } = Object.create(null);
+
+  /**
+   * Incremented whenever a bookmark is added or changed.
+   */
+  bookmarksVersion: number = 0;
+
   countersById: { [key: string]: CssCascade.CounterValues } =
     Object.create(null);
+  // The page-controlled counter names of the page of each target, which
+  // differ between pages with different counter rules (Issue #2341).
+  pageControlledCounterNamesById: {
+    [key: string]: { [key: string]: boolean };
+  } = Object.create(null);
   pageCountersById: { [key: string]: CssCascade.CounterValues } =
     Object.create(null);
   pageDocCountersById: { [key: string]: CssCascade.CounterValues } =
     Object.create(null);
+  // The first fragments of the targets, by spine index and element offset,
+  // to complete the text of a target split across pages from its following
+  // fragments (Issue #2311). An element can be a target under several ids
+  // (id and name).
+  private targetFirstFragments = new Map<
+    string,
+    { ids: Set<string>; pageIndex: number; firstFragment: Element }
+  >();
+  private targetFirstFragmentKeys = new Map<string, string>();
+  /**
+   * Look up the container of a laid-out page of a spine item; set by the
+   * view that lays out the pages.
+   */
+  pageContainerLookup:
+    ((spineIndex: number, pageIndex: number) => Element | null) | null = null;
+
+  // Targets whose text in pageTextById is complete: recorded from a fragment
+  // that holds the whole element, or completed from all its fragments.
+  private completeTargetTextIds = new Set<string>();
+  // Targets whose text changed when it was completed.
+  private changedTargetTextIds = new Set<string>();
   pageTextById: { [key: string]: { [pseudoElement: string]: string } } =
     Object.create(null);
   currentPageDocCounters: CssCascade.CounterValues | null = null;
@@ -901,6 +1082,12 @@ export class CounterStore {
   } = Object.create(null);
   currentPageCounters: CssCascade.CounterValues = Object.create(null);
   previousPageCounters: CssCascade.CounterValues = Object.create(null);
+  // Finished-page values include @page counter resets, sets, and increments.
+  // Keep them independently of IDs so every page can be patched after a shift.
+  private pageCountersByPage = new WeakMap<
+    Vtree.Page,
+    CssCascade.CounterValues
+  >();
   // Issue #1999: remember the page-counter base from before a page-local
   // override so later pages can resume the inherited sequence.
   pageCountersBeforeOverride: CssCascade.CounterValues = Object.create(null);
@@ -908,13 +1095,21 @@ export class CounterStore {
   // start element offset, recorded when each page is finished. Used to resolve
   // page-based counters in named strings (string-set) against the page that
   // actually contains the assignment element, regardless of which page first
-  // uses the named string.
+  // uses the named string. Element offsets are numbered per source document,
+  // so the snapshots are kept per spine index (Issue #2232).
   hasDeferredNamedStrings = false;
+  // The expressions of string() and element(), whose values depend on the
+  // content laid out on the page (Issue #2315).
+  runningValueExprs: Exprs.Val[] = [];
+  // The expressions of target-counter(), target-counters() and target-text(),
+  // whose values depend on where the targets are laid out (Issue #2345).
+  targetValueExprs: Exprs.Val[] = [];
   namedStringPageSnapshots: {
-    [startOffset: number]: {
-      lastOffset: number;
-      spineIndex: number;
-      counters: CssCascade.CounterValues;
+    [spineIndex: number]: {
+      [startOffset: number]: {
+        lastOffset: number;
+        counters: CssCascade.CounterValues;
+      };
     };
   } = Object.create(null);
   // Issue #1997: patchable counter(page) expressions used inside named strings,
@@ -924,6 +1119,7 @@ export class CounterStore {
   namedStringPageCounterExprMap: {
     [exprKey: string]: {
       expr: Exprs.Val;
+      spineIndex: number;
       offset: number;
       counterName: string;
       format: (p1: number[]) => string;
@@ -945,7 +1141,23 @@ export class CounterStore {
     number,
     Map<number, Set<string>>
   >();
-  private targetsMovedEarlierAfterPageBreak = new Set<string>();
+  // The index in the publication of the first page of the spine item when
+  // each reference target was laid out (see setCurrentSpinePageOffset), and
+  // how the targets have moved, for the layout constraint (Issues #2306,
+  // #2308).
+  private targetSpinePageOffsets = new Map<string, number>();
+  private targetsMovedLater = new Set<string>();
+  private targetsHeldAtPage = new Set<string>();
+  private targetsMovedDespiteHold = new Set<string>();
+  // A target moved to the page finished last (see takeTargetMoved).
+  private targetMovedToPage = false;
+  private currentSpinePageOffset: number | null = null;
+  // The number of pages written into counter(pages) by finishLastPage(), or
+  // null before the last page has been finished.
+  private finishedPageCount: number | null = null;
+  // True when a page has been written with another number of pages since
+  // finishLastPage() and the other pages are left to updateFinishedPages().
+  private finishedPagesStale = false;
   pageControlledCounterNames: { [key: string]: boolean } = Object.assign(
     Object.create(null),
     { page: true },
@@ -976,6 +1188,40 @@ export class CounterStore {
     public readonly documentURLTransformer: Base.DocumentURLTransformer,
   ) {
     this.currentPageCounters["page"] = [0];
+  }
+
+  /**
+   * Add or update the bookmark of the element at `bookmark.offset` in the
+   * document `docURL`.
+   */
+  setBookmark(docURL: string, bookmark: Bookmark): void {
+    const bookmarks =
+      this.bookmarksByDocURL[docURL] || (this.bookmarksByDocURL[docURL] = []);
+    let i = bookmarks.length;
+    while (i > 0 && bookmarks[i - 1].offset > bookmark.offset) {
+      i--;
+    }
+    const prev = i > 0 ? bookmarks[i - 1] : null;
+    if (prev && prev.offset === bookmark.offset) {
+      if (
+        prev.level === bookmark.level &&
+        prev.label === bookmark.label &&
+        prev.closed === bookmark.closed &&
+        prev.id === bookmark.id
+      ) {
+        return;
+      }
+      bookmarks[i - 1] = bookmark;
+    } else {
+      bookmarks.splice(i, 0, bookmark);
+    }
+    this.bookmarksVersion++;
+  }
+
+  hasBookmarks(): boolean {
+    return Object.keys(this.bookmarksByDocURL).some(
+      (url) => this.bookmarksByDocURL[url].length > 0,
+    );
   }
 
   createCounterListener(baseURL: string): CssCascade.CounterListener {
@@ -1028,6 +1274,226 @@ export class CounterStore {
 
   isPageControlledCounter(name: string): boolean {
     return !!this.pageControlledCounterNames[name];
+  }
+
+  /**
+   * Adjust element counter values for cross-scope page-controlled counters.
+   * The page counter operates at the outermost scope, so only the first
+   * (outermost) counter value is adjusted. Returns the adjusted array.
+   */
+  adjustCountersForCrossScope(
+    name: string,
+    elementCounters: number[],
+    pageCounters: CssCascade.CounterValues | null,
+    docStartCounters: CssCascade.CounterValues | null,
+    pageControlledCounterNames: { [key: string]: boolean },
+  ): number[] {
+    if (!pageControlledCounterNames[name] || !pageCounters) {
+      return elementCounters;
+    }
+    const pageVals = pageCounters[name] || [];
+    const pageVal = pageVals.length ? pageVals.at(-1) : 0;
+    const docStartVals = docStartCounters?.[name] || [];
+    const docStartVal = docStartVals.length ? docStartVals[0] : 0;
+    if (!elementCounters.length) {
+      return [pageVal];
+    }
+    const adjustedFirst = pageVal + (elementCounters[0] - docStartVal);
+    return [adjustedFirst, ...elementCounters.slice(1)];
+  }
+
+  /**
+   * The page-controlled counter names of the page of a target: those of the
+   * current page if the target is laid out on it, or else those of the page
+   * where it was laid out.
+   */
+  getTargetPageControlledCounterNames(id: string): {
+    [key: string]: boolean;
+  } {
+    if (this.currentPage?.getReferenceTargets(id).length) {
+      return this.pageControlledCounterNames;
+    }
+    return (
+      this.pageControlledCounterNamesById[id] ?? this.pageControlledCounterNames
+    );
+  }
+
+  /**
+   * Returns page-based counter values for an element with the specified ID.
+   * Returns null if the element has not been laid out yet.
+   * @param transformedId ID transformed by DocumentURLTransformer to handle a
+   *     reference across multiple source documents
+   */
+  getTargetPageCounters(
+    transformedId: string,
+  ): CssCascade.CounterValues | null {
+    if (this.currentPage?.getReferenceTargets(transformedId).length) {
+      return this.currentPageCounters;
+    } else {
+      return this.pageCountersById[transformedId] || null;
+    }
+  }
+
+  /**
+   * Returns document counter snapshot at the start of the page where the
+   * target element was laid out. Returns null if the element has not been
+   * laid out yet.
+   */
+  getTargetPageDocCounters(
+    transformedId: string,
+  ): CssCascade.CounterValues | null {
+    if (this.currentPage?.getReferenceTargets(transformedId).length) {
+      return this.currentPageDocCounters;
+    } else {
+      return this.pageDocCountersById[transformedId] || null;
+    }
+  }
+
+  /**
+   * Returns page-based text content for an element with the specified ID.
+   * Returns null if the element has not been laid out yet.
+   * @param transformedId ID transformed by DocumentURLTransformer to handle a
+   *     reference across multiple source documents
+   * @param pseudoElement Pseudo-element to extract text from (content, before, after, first-letter, marker)
+   */
+  getTargetPageText(
+    transformedId: string,
+    pseudoElement: string,
+  ): string | null {
+    const elements = this.currentPage?.getReferenceTargets(transformedId) ?? [];
+    const completeText = this.getCompleteTargetText(transformedId);
+    if (
+      elements.length &&
+      completeText &&
+      (pseudoElement === "content" ||
+        (pseudoElement === "after" &&
+          (getOwnPseudoElementText(elements[0], "after") === null ||
+            isBoxBrokenAt(elements[0], "end"))))
+    ) {
+      // The element can be the first fragment of a target split across
+      // pages: use the content and ::after text completed in an earlier
+      // layout (Issue #2311). The ::after text of a fragment that holds the
+      // end of the element is read from the fragment.
+      return completeText[pseudoElement] ?? "";
+    }
+    if (elements.length) {
+      // Element is on current page - extract text for specific pseudo-element
+      if (elements && elements.length > 0) {
+        const element = elements[0];
+
+        if (
+          pseudoElement === "before" ||
+          pseudoElement === "after" ||
+          pseudoElement === "marker"
+        ) {
+          return extractPseudoElementText(element, pseudoElement);
+        }
+        // For content and other pseudo-elements, fall back to content (excluding ::before and ::after)
+        return extractPseudoElementText(element, "content");
+      }
+      return "";
+    } else {
+      // Check if the ID exists in pageTextById
+      // Need to distinguish between "not yet laid out" (undefined) and "empty text" ("")
+      if (transformedId in this.pageTextById) {
+        const textMap = this.pageTextById[transformedId];
+        return textMap[pseudoElement] !== undefined
+          ? textMap[pseudoElement]
+          : textMap["content"] || "";
+      }
+      return null;
+    }
+  }
+
+  /**
+   * The values of a counter for target-counter() of a target that is laid
+   * out, as CounterResolver.getTargetCounterVal() gets them: the counter
+   * values of the element, adjusted for a page-controlled counter, or the
+   * page-based counter values of its page. Not only the page-based ones:
+   * those of the page also include the document counters at the page, e.g. a
+   * figure counter of the figures before the target. (Issue #2341)
+   * Returns null if the target is not laid out yet.
+   */
+  private getTargetCounterValues(id: string, name: string): number[] | null {
+    const pageCounters = this.getTargetPageCounters(id);
+    if (!pageCounters) {
+      return null;
+    }
+    const elementCounters = this.countersById[id]?.[name];
+    if (elementCounters) {
+      return this.adjustCountersForCrossScope(
+        name,
+        elementCounters,
+        pageCounters,
+        this.getTargetPageDocCounters(id),
+        this.getTargetPageControlledCounterNames(id),
+      );
+    }
+    return pageCounters[name] ?? null;
+  }
+
+  /**
+   * The value of target-text() of a target that is laid out, as
+   * CounterResolver.getTargetTextVal() gets it, or null if the target is not
+   * laid out yet.
+   */
+  private getTargetTextValueOfLaidOutTarget(
+    id: string,
+    pseudoElement: string,
+  ): string | null {
+    if (pseudoElement === "first-letter") {
+      const texts = ["before", "content", "after"].map((p) =>
+        this.getTargetPageText(id, p),
+      );
+      if (texts.every((text) => text === null)) {
+        return null;
+      }
+      return texts.join("").match(Base.firstLetterPattern)?.[0] ?? "";
+    }
+    return this.getTargetPageText(id, pseudoElement);
+  }
+
+  /**
+   * Write the values of target-counter() and target-text() of the targets
+   * laid out so far into the running elements in the margin boxes of the
+   * page being laid out, before the margin boxes are sized. A running element
+   * in a margin box is a copy of the element laid out earlier, e.g. before
+   * its target on the same page, and the values written into it later (see
+   * writeFinalPageValues()) may not fit in the size of the margin box. The
+   * references are recorded for the page, as for those laid out in it, so
+   * that the page is laid out again when a target is laid out or moves.
+   * (Issue #2342)
+   */
+  updateRunningElementValues(root: Element): void {
+    for (const node of root.querySelectorAll(
+      `[${TARGET_COUNTER_IN_RUNNING_ATTR}]`,
+    )) {
+      const key = node.getAttribute(TARGET_COUNTER_ATTR);
+      const expr = this.targetCounterExprs.find((o) => o.expr.key === key);
+      if (expr?.transformedId) {
+        const arr = this.getTargetCounterValues(expr.transformedId, expr.name);
+        if (arr) {
+          node.textContent = expr.format(arr.at(-1));
+        }
+        this.saveReferenceOfCurrentPage(expr.transformedId, !!arr);
+      }
+    }
+    for (const node of root.querySelectorAll(
+      `[${TARGET_TEXT_IN_RUNNING_ATTR}]`,
+    )) {
+      const key = node.getAttribute(TARGET_TEXT_ATTR);
+      const expr = this.targetTextExprs.find((o) => o.expr.key === key);
+      if (expr?.transformedId) {
+        const text = this.getTargetTextValueOfLaidOutTarget(
+          expr.transformedId,
+          expr.pseudoElement,
+        );
+        if (text !== null) {
+          node.textContent = text;
+        }
+        this.saveReferenceOfCurrentPage(expr.transformedId, text !== null);
+      }
+    }
   }
 
   private definePageCounter(counterName: string, value: number) {
@@ -1305,10 +1771,225 @@ export class CounterStore {
    * @param resolved If the reference is already resolved or not.
    */
   saveReferenceOfCurrentPage(id: string, resolved: boolean) {
-    if (!this.newReferencesOfCurrentPage.some((ref) => ref.targetId === id)) {
-      const ref = new TargetCounterReference(id, resolved);
-      this.newReferencesOfCurrentPage.push(ref);
+    const ref = this.newReferencesOfCurrentPage.find(
+      (ref) => ref.targetId === id,
+    );
+    if (!ref) {
+      this.newReferencesOfCurrentPage.push(
+        new TargetCounterReference(id, resolved),
+      );
+    } else if (!resolved && ref.isResolved()) {
+      // Another reference to the target on this page is not resolved yet,
+      // e.g. target-counters() of a target whose text for target-text() is
+      // kept while its spine item is laid out again (Issue #2314): the page
+      // must be laid out again when the target is laid out.
+      ref.unresolve();
     }
+  }
+
+  /**
+   * Record the text of a target for target-text() from its first fragment.
+   * If the target is split across pages, its content and ::after text are
+   * completed from its following fragments (Issue #2311).
+   */
+  private recordTargetText(
+    id: string,
+    spineIndex: number,
+    pageIndex: number,
+    element: Element,
+  ) {
+    const offset = element.getAttribute(Base.ELEMENT_OFFSET_ATTR);
+    const key = offset ? `${spineIndex}:${offset}` : null;
+    const oldKey = this.targetFirstFragmentKeys.get(id);
+    if (oldKey && oldKey !== key) {
+      this.removeTargetFirstFragment(oldKey, id);
+    }
+    if (key) {
+      const entry = this.targetFirstFragments.get(key);
+      if (entry?.firstFragment === element) {
+        entry.ids.add(id);
+      } else {
+        this.targetFirstFragments.set(key, {
+          ids: new Set([id]),
+          pageIndex,
+          firstFragment: element,
+        });
+      }
+      this.targetFirstFragmentKeys.set(id, key);
+    } else {
+      this.targetFirstFragmentKeys.delete(id);
+    }
+    const text = extractTargetText(element);
+    const completeText = this.completeTargetTextIds.has(id)
+      ? this.pageTextById[id]
+      : undefined;
+    const endsHere =
+      getOwnPseudoElementText(element, "after") !== null &&
+      !isBoxBrokenAt(element, "end");
+    if (
+      completeText &&
+      !endsHere &&
+      // A repeated footer at the end of a first fragment is part of the
+      // complete text only at its end.
+      completeText.content.startsWith(
+        extractFragmentsContentText([element], true),
+      )
+    ) {
+      // The target may be split (again or newly): keep its complete content
+      // and ::after text from an earlier layout, since they are completed
+      // again only when its last fragment is laid out, and take the text of
+      // the pseudo-elements of this fragment.
+      if (
+        completeText.before !== text.before ||
+        completeText.marker !== text.marker
+      ) {
+        this.changedTargetTextIds.add(id);
+      }
+      this.pageTextById[id] = {
+        ...completeText,
+        before: text.before,
+        marker: text.marker,
+      };
+    } else {
+      this.pageTextById[id] = text;
+      if (isBoxBrokenAt(element, "end")) {
+        this.completeTargetTextIds.delete(id);
+      } else {
+        // The element ends in this fragment, unless it is broken by a forced
+        // break, whose text is then completed from its following fragments.
+        this.completeTargetTextIds.add(id);
+      }
+    }
+  }
+
+  private removeTargetFirstFragment(key: string, id: string) {
+    const entry = this.targetFirstFragments.get(key);
+    entry?.ids.delete(id);
+    if (entry && entry.ids.size === 0) {
+      this.targetFirstFragments.delete(key);
+    }
+  }
+
+  /**
+   * Complete the text of the targets whose last fragment is on the current
+   * page, from their fragments on the pages from the first fragment to this
+   * one as they are laid out now. If one of these pages is not in the
+   * document, e.g. because it is being laid out again, the text is completed
+   * when the current page is laid out again.
+   */
+  private collectSplitTargetTexts(spineIndex: number, pageIndex: number) {
+    const container = this.currentPage?.container;
+    if (!container || this.targetFirstFragments.size === 0) {
+      return;
+    }
+    // The last following fragment on this page of each target.
+    const lastFragments = new Map<string, Element>();
+    for (const fragment of container.querySelectorAll("[data-viv-box-break]")) {
+      const offset = fragment.getAttribute(Base.ELEMENT_OFFSET_ATTR);
+      const key = `${spineIndex}:${offset}`;
+      if (
+        offset &&
+        isBoxBrokenAt(fragment, "start") &&
+        this.targetFirstFragments.has(key)
+      ) {
+        lastFragments.set(key, fragment);
+      }
+    }
+    for (const [key, lastFragment] of lastFragments) {
+      const {
+        ids,
+        pageIndex: firstPageIndex,
+        firstFragment,
+      } = this.targetFirstFragments.get(key)!;
+      if (
+        isBoxBrokenAt(lastFragment, "end") ||
+        pageIndex < firstPageIndex ||
+        !firstFragment.isConnected
+      ) {
+        continue;
+      }
+      const offset = lastFragment.getAttribute(Base.ELEMENT_OFFSET_ATTR)!;
+      const following: Element[] = [];
+      let complete = true;
+      for (let i = firstPageIndex; i <= pageIndex && complete; i++) {
+        const pageContainer =
+          i === pageIndex ? container : this.findPageContainer(spineIndex, i);
+        if (pageContainer) {
+          following.push(...this.getFollowingFragments(pageContainer, offset));
+        } else {
+          complete = false;
+        }
+      }
+      if (!complete) {
+        continue;
+      }
+      const fragments = [firstFragment, ...following];
+      const text = extractTargetText(firstFragment);
+      text.content = extractFragmentsContentText(fragments);
+      // The element's own ::after can be split across fragments too.
+      text.after = fragments
+        .map((fragment) => getOwnPseudoElementText(fragment, "after") ?? "")
+        .join("");
+      for (const id of ids) {
+        this.completeTargetTextIds.add(id);
+        const old = this.pageTextById[id];
+        if (!old || Object.keys(text).some((k) => old[k] !== text[k])) {
+          this.pageTextById[id] = { ...text };
+          this.changedTargetTextIds.add(id);
+        }
+      }
+    }
+  }
+
+  /**
+   * The fragments of the element at `offset` in `root` that continue from an
+   * earlier fragment.
+   */
+  private getFollowingFragments(root: Element, offset: string): Element[] {
+    return Array.from(
+      root.querySelectorAll(`[${Base.ELEMENT_OFFSET_ATTR}="${offset}"]`),
+    ).filter((fragment) => isBoxBrokenAt(fragment, "start"));
+  }
+
+  private findPageContainer(
+    spineIndex: number,
+    pageIndex: number,
+  ): Element | null {
+    const pageContainer =
+      this.pageContainerLookup?.(spineIndex, pageIndex) ?? null;
+    return pageContainer?.isConnected ? pageContainer : null;
+  }
+
+  /**
+   * The complete text of a target, recorded from a fragment that holds the
+   * whole element or completed from all its fragments, or null.
+   */
+  getCompleteTargetText(
+    id: string,
+  ): { [pseudoElement: string]: string } | null {
+    return this.completeTargetTextIds.has(id)
+      ? (this.pageTextById[id] ?? null)
+      : null;
+  }
+
+  /**
+   * Return and clear the targets whose text for target-text() changed when it
+   * was completed from the following fragments of a split target. The
+   * references laid out with the text of the first fragment need to be
+   * updated.
+   */
+  takeChangedTargetTextIds(): Set<string> {
+    const ids = new Set<string>();
+    if (this.changedTargetTextIds.size > 0) {
+      // Only the targets of target-text() references can have stale values.
+      for (const { transformedId } of this.targetTextExprs) {
+        if (this.changedTargetTextIds.has(transformedId)) {
+          ids.add(transformedId);
+        }
+      }
+      this.changedTargetTextIds.clear();
+    }
+    return ids;
   }
 
   /**
@@ -1318,7 +1999,18 @@ export class CounterStore {
    * @param pageIndex Index of the currently laid out page in its spine item
    */
   finishPage(spineIndex: number, pageIndex: number) {
-    const ids = Object.keys(this.currentPage.elementsById);
+    const spinePageOffset = this.currentSpinePageOffset;
+    const pagePosition =
+      spinePageOffset === null ? null : spinePageOffset + pageIndex;
+    this.currentSpinePageOffset = null;
+    this.pageCountersByPage.set(
+      this.currentPage,
+      cloneCounterValues(this.currentPageCounters),
+    );
+    const ids = Object.keys(this.currentPage.elementsById).filter(
+      (id) => this.currentPage.getReferenceTargets(id).length > 0,
+    );
+    const movedTargetIds: string[] = [];
     if (ids.length > 0) {
       const currentPageCounters = cloneCounterValues(this.currentPageCounters);
       const currentPageDocCounters = this.currentPageDocCounters
@@ -1326,29 +2018,34 @@ export class CounterStore {
         : null;
       ids.forEach((id) => {
         this.pageCountersById[id] = currentPageCounters;
+        this.pageControlledCounterNamesById[id] =
+          this.pageControlledCounterNames;
         if (currentPageDocCounters) {
           this.pageDocCountersById[id] = currentPageDocCounters;
         }
 
         // Capture text content for target-text()
-        const elements = this.currentPage.elementsById[id];
+        const elements = this.currentPage.getReferenceTargets(id);
         if (elements && elements.length > 0) {
-          const element = elements[0];
-          this.pageTextById[id] = {
-            content: extractPseudoElementText(element, "content"),
-            before: extractPseudoElementText(element, "before"),
-            after: extractPseudoElementText(element, "after"),
-            marker: extractPseudoElementText(element, "marker"),
-          };
+          this.recordTargetText(id, spineIndex, pageIndex, elements[0]);
         }
 
-        const oldPageIndex = this.pageIndicesById[id];
-        if (oldPageIndex && oldPageIndex.pageIndex < pageIndex) {
-          this.unresolveReferences(id);
+        if (this.pageIndicesById[id]) {
+          const move = this.compareWithTargetPage(id, pageIndex, pagePosition);
+          if (move !== 0) {
+            this.recordTargetMove(id, move > 0);
+            movedTargetIds.push(id);
+          }
         }
         this.pageIndicesById[id] = { spineIndex, pageIndex };
+        if (spinePageOffset === null) {
+          this.targetSpinePageOffsets.delete(id);
+        } else {
+          this.targetSpinePageOffsets.set(id, spinePageOffset);
+        }
       });
     }
+    this.collectSplitTargetTexts(spineIndex, pageIndex);
     this.discardReferencesFromPage(spineIndex, pageIndex);
     const prevPageCounters = this.previousPageCounters;
     let ref: TargetCounterReference | undefined;
@@ -1382,6 +2079,15 @@ export class CounterStore {
         targetIdsByPage.set(pageIndex, targetIds);
       }
       targetIds.add(ref.targetId);
+    }
+    // Unresolve the references to the moved targets after recording the
+    // references of this page, which may have been resolved with the old page
+    // of a target that moved to this page.
+    for (const id of movedTargetIds) {
+      this.unresolveReferences(id);
+    }
+    if (movedTargetIds.some((id) => !this.targetsMovedDespiteHold.has(id))) {
+      this.targetMovedToPage = true;
     }
     if (this.hasDeferredNamedStrings && this.currentPage) {
       this.recordNamedStringPageSnapshot(spineIndex);
@@ -1444,21 +2150,18 @@ export class CounterStore {
    * offset range, so page-based counters in named strings (string-set) can be
    * resolved against the page that contains the assignment element (Issue
    * #1997). Re-finishing a page (relayout) overwrites the previous snapshot.
-   * The spine index is stored so the snapshot can be shifted together with
-   * pageCountersById when a preceding spine's page count changes (see
+   * The snapshots are kept per spine index, since element offsets are numbered
+   * per source document (Issue #2232), and so they can be shifted together
+   * with pageCountersById when a preceding spine's page count changes (see
    * adjustPageCountersOfLaterSpines).
    */
   private recordNamedStringPageSnapshot(spineIndex: number) {
-    const page = this.currentPage;
-    const startOffset = page.isBlankPage ? page.offset - 1 : page.offset;
-    const lastOffset = page.isBlankPage
-      ? startOffset
-      : Math.max(
-          startOffset,
-          ...Array.from(
-            page.container.querySelectorAll(`[${Base.ELEMENT_OFFSET_ATTR}]`),
-          ).map((e) => parseInt(e.getAttribute(Base.ELEMENT_OFFSET_ATTR), 10)),
-        );
+    const { startOffset, lastOffset } = getPageOffsetRange(this.currentPage);
+    if (lastOffset < startOffset) {
+      // No element of the page: its snapshot would replace the one of the
+      // page that has the element at the same start offset. (Issue #2375)
+      return;
+    }
     // Repagination (e.g. after target-text/TOC expansion) can change page
     // boundaries, so a previously recorded snapshot may now span a different
     // offset range. Drop only stale entries that start at/after the new page's
@@ -1468,36 +2171,45 @@ export class CounterStore {
     // (a fragmented element, or a blank page using offset-1), and in that case
     // the earlier page's snapshot must remain the one returned so counter(page)
     // freezes to the assignment page (Issue #1997).
-    for (const key of Object.keys(this.namedStringPageSnapshots)) {
+    const snapshots =
+      this.namedStringPageSnapshots[spineIndex] ||
+      (this.namedStringPageSnapshots[spineIndex] = Object.create(null));
+    for (const key of Object.keys(snapshots)) {
       const existingStart = parseInt(key, 10);
       if (existingStart <= startOffset) continue;
-      const existing = this.namedStringPageSnapshots[existingStart];
+      const existing = snapshots[existingStart];
       if (existingStart <= lastOffset && startOffset <= existing.lastOffset) {
-        delete this.namedStringPageSnapshots[existingStart];
+        delete snapshots[existingStart];
       }
     }
-    this.namedStringPageSnapshots[startOffset] = {
+    snapshots[startOffset] = {
       lastOffset,
-      spineIndex,
       counters: cloneCounterValues(this.currentPageCounters),
     };
   }
 
   /**
-   * Return the page counters captured for the finished page whose element
-   * offset range contains the given offset, or null when no such page has been
-   * finished yet (Issue #1997).
+   * Return the page counters captured for the finished page of the given spine
+   * item whose element offset range contains the given offset, or null when no
+   * such page has been finished yet (Issue #1997).
    */
-  getPageCountersForOffset(offset: number): CssCascade.CounterValues | null {
+  getPageCountersForOffset(
+    spineIndex: number,
+    offset: number,
+  ): CssCascade.CounterValues | null {
+    const snapshots = this.namedStringPageSnapshots[spineIndex];
+    if (!snapshots) {
+      return null;
+    }
     // Snapshot keys are numeric page start offsets; Object.keys returns them in
     // ascending order, so once a page starts after the target offset no later
     // page can contain it.
-    for (const key of Object.keys(this.namedStringPageSnapshots)) {
+    for (const key of Object.keys(snapshots)) {
       const startOffset = parseInt(key, 10);
       if (startOffset > offset) {
         break;
       }
-      const snap = this.namedStringPageSnapshots[startOffset];
+      const snap = snapshots[startOffset];
       if (offset <= snap.lastOffset) {
         return snap.counters;
       }
@@ -1533,23 +2245,27 @@ export class CounterStore {
     // counter(page) for deferred named strings) in sync with the shifted page
     // numbers so running headers assigned in later spines stay correct.
     for (const key of Object.keys(this.namedStringPageSnapshots)) {
-      const snap = this.namedStringPageSnapshots[parseInt(key, 10)];
-      if (
-        snap.spineIndex > expandedSpineIndex &&
-        snap.counters["page"] &&
-        !adjusted.has(snap.counters)
-      ) {
-        adjusted.add(snap.counters);
-        snap.counters["page"] = snap.counters["page"].map((v) => v + pageDelta);
+      const spineIndex = parseInt(key, 10);
+      if (spineIndex <= expandedSpineIndex) continue;
+      const snapshots = this.namedStringPageSnapshots[spineIndex];
+      for (const startKey of Object.keys(snapshots)) {
+        const snap = snapshots[parseInt(startKey, 10)];
+        if (snap.counters["page"] && !adjusted.has(snap.counters)) {
+          adjusted.add(snap.counters);
+          snap.counters["page"] = snap.counters["page"].map(
+            (v) => v + pageDelta,
+          );
+        }
       }
     }
   }
 
   /**
    * Drop references whose source page belongs to spine items that are about to
-   * be rebuilt, and invalidate target snapshots owned by that suffix. Retain
-   * pageIndicesById so unresolved forward references can still locate and
-   * render their targets while the suffix is reconstructed.
+   * be rebuilt. Retain pageIndicesById so unresolved forward references can
+   * still locate and render their targets while the suffix is reconstructed,
+   * and the page counters and texts of the targets in the suffix, which are
+   * updated when the targets are laid out again.
    */
   discardReferencesFromSpine(firstSpineIndex: number): void {
     const targetIds = new Set([
@@ -1565,16 +2281,24 @@ export class CounterStore {
 
     for (const id of Object.keys(this.pageIndicesById)) {
       if (this.pageIndicesById[id].spineIndex >= firstSpineIndex) {
-        delete this.pageCountersById[id];
-        delete this.pageDocCountersById[id];
-        delete this.pageTextById[id];
+        // Keep the page counters of the target for target-counter() and its
+        // text for target-text(): otherwise the references to it in earlier
+        // spine items show "??" again while it is laid out again, and their
+        // pages change size and make the following spine items laid out again
+        // with each pass (Issues #2314, #2327). The references whose values
+        // change are laid out again after the pass.
+        const key = this.targetFirstFragmentKeys.get(id);
+        if (key) {
+          this.removeTargetFirstFragment(key, id);
+          this.targetFirstFragmentKeys.delete(id);
+        }
       }
     }
 
     for (const key of Object.keys(this.namedStringPageSnapshots)) {
-      const snapshot = this.namedStringPageSnapshots[parseInt(key, 10)];
-      if (snapshot.spineIndex >= firstSpineIndex) {
-        delete this.namedStringPageSnapshots[parseInt(key, 10)];
+      const spineIndex = parseInt(key, 10);
+      if (spineIndex >= firstSpineIndex) {
+        delete this.namedStringPageSnapshots[spineIndex];
       }
     }
 
@@ -1608,8 +2332,7 @@ export class CounterStore {
         if (!expr || !expr.transformedId) {
           return null;
         }
-        const arr: number[] | undefined =
-          this.pageCountersById[expr.transformedId]?.[expr.name];
+        const arr = this.getTargetCounterValues(expr.transformedId, expr.name);
         if (!arr) {
           return null;
         }
@@ -1628,31 +2351,46 @@ export class CounterStore {
   updateTargetTextNodesInPages(
     pages: Vtree.Page[],
     changedTargetIds?: Set<string>,
+    onlyTargetIds?: Set<string>,
   ): Set<Vtree.Page> {
     return this.updateGeneratedContentNodesInPages(
       pages,
       TARGET_TEXT_ATTR,
       (key) => {
         const expr = this.targetTextExprs.find((o) => o.expr.key === key);
-        if (!expr || !expr.transformedId) {
+        if (
+          !expr ||
+          !expr.transformedId ||
+          (onlyTargetIds && !onlyTargetIds.has(expr.transformedId))
+        ) {
           return null;
         }
         const text = this.pageTextById[expr.transformedId];
         if (!text) {
           return null;
         }
-        let value: string;
-        if (expr.pseudoElement === "first-letter") {
-          const fullText =
-            (text.before ?? "") + (text.content ?? "") + (text.after ?? "");
-          value = fullText.match(Base.firstLetterPattern)?.[0] ?? "";
-        } else {
-          value = text[expr.pseudoElement] ?? "";
-        }
-        return { id: expr.transformedId, value };
+        return {
+          id: expr.transformedId,
+          value: this.getTargetTextValue(text, expr.pseudoElement),
+        };
       },
       changedTargetIds,
     );
+  }
+
+  /**
+   * The value of target-text() for the stored text of a target.
+   */
+  private getTargetTextValue(
+    text: { [pseudoElement: string]: string },
+    pseudoElement: string,
+  ): string {
+    if (pseudoElement === "first-letter") {
+      const fullText =
+        (text.before ?? "") + (text.content ?? "") + (text.after ?? "");
+      return fullText.match(Base.firstLetterPattern)?.[0] ?? "";
+    }
+    return text[pseudoElement] ?? "";
   }
 
   /**
@@ -1684,22 +2422,20 @@ export class CounterStore {
   /**
    * Resolve page-level counter values for a page.
    *
-   * Prefer an explicit per-page snapshot when one is supplied. Otherwise fall
-   * back to looking up tracked element IDs on the page via pageCountersById.
-   *
-   * Note: explicitCounters are pageCounterStarts (pre-increment snapshots),
-   * while pageCountersById stores post-increment values. When using
-   * explicitCounters as a fallback, the caller should be aware of this
-   * distinction. For the "page" counter the difference is +1, but this
-   * method returns whichever snapshot it finds without adjustment.
+   * Prefer the finished page's own post-increment snapshot. For pages without
+   * one, use a canonical target's snapshot or the supplied starting counters.
    */
   private getPageCountersForPage(
     page: Vtree.Page,
     explicitCounters?: CssCascade.CounterValues | null,
   ): CssCascade.CounterValues | null {
-    // First try pageCountersById (post-render values) via any tracked element
+    const pageCounters = this.pageCountersByPage.get(page);
+    if (pageCounters) {
+      return pageCounters;
+    }
     const elementIds = Object.keys(page.elementsById);
     for (const elementId of elementIds) {
+      if (!page.getReferenceTargets(elementId).length) continue;
       const counters = this.pageCountersById[elementId];
       if (counters) {
         return counters;
@@ -1713,20 +2449,35 @@ export class CounterStore {
   }
 
   /**
+   * Returns the page-based counter values of a finished page, including the
+   * page's own @page counter resets, sets, and increments.
+   */
+  getFinishedPageCounters(page: Vtree.Page): CssCascade.CounterValues | null {
+    const pageCounters = this.pageCountersByPage.get(page);
+    return pageCounters ? cloneCounterValues(pageCounters) : null;
+  }
+
+  /**
    * Walk through page-counter DOM nodes in the given page containers and
-   * update their text content from the adjusted pageCountersById snapshots.
-   * Called after adjustPageCountersOfLaterSpines has shifted the counters.
+   * update their text content from their finished-page counter snapshots.
+   * Called after adjustPageCountersOfLaterSpines has shifted target snapshots.
    *
-   * When available, pass explicit per-page counter snapshots aligned with the
-   * given pages so pages without tracked element IDs are also updated.
+   * Pass the page-count change to shift the finished-page snapshots, and pass
+   * page-start counters as a fallback for pages without a finished snapshot.
    */
   updatePageCounterNodesInPages(
     pages: Vtree.Page[],
     pageCountersByPage?: Array<CssCascade.CounterValues | null>,
+    pageDelta = 0,
   ): void {
     for (let i = 0; i < pages.length; i++) {
       const page = pages[i];
       if (!page?.container) continue;
+
+      const pageCounters = this.pageCountersByPage.get(page);
+      if (pageDelta && pageCounters?.["page"]) {
+        pageCounters["page"] = pageCounters["page"].map((v) => v + pageDelta);
+      }
 
       // Issue #1997: patch counter(page) nodes inside named strings from the
       // assignment-page snapshot (which adjustPageCountersOfLaterSpines has
@@ -1738,7 +2489,10 @@ export class CounterStore {
         const key = node.getAttribute(NAMED_STRING_PAGE_COUNTER_ATTR);
         const entry = this.namedStringPageCounterExprMap[key];
         if (!entry) continue;
-        const counters = this.getPageCountersForOffset(entry.offset);
+        const counters = this.getPageCountersForOffset(
+          entry.spineIndex,
+          entry.offset,
+        );
         const values = counters?.[entry.counterName];
         if (values) {
           node.textContent = entry.format(values);
@@ -1859,21 +2613,27 @@ export class CounterStore {
 
   /**
    * Get (or lazily create) a patchable expression for a counter(page) used
-   * inside a named string assigned at the given element offset. The expression
-   * reads its value from the assignment-page snapshot so it stays correct after
-   * cross-spine repagination shifts page numbers (Issue #1997). The same
-   * (offset, counterName) pair always reuses the same expression to avoid
-   * unbounded growth across margin-box re-renders.
+   * inside a named string assigned at the given element offset in the given
+   * spine item. The expression reads its value from the assignment-page
+   * snapshot so it stays correct after cross-spine repagination shifts page
+   * numbers (Issue #1997). The same (spineIndex, offset, counterName) always
+   * reuses the same expression to avoid unbounded growth across margin-box
+   * re-renders.
    */
   getOrCreateNamedStringPageCounterExpr(
     pageScope: Exprs.LexicalScope,
+    spineIndex: number,
     offset: number,
     counterName: string,
     format: (p1: number[]) => string,
   ): Exprs.Val {
     for (const key in this.namedStringPageCounterExprMap) {
       const entry = this.namedStringPageCounterExprMap[key];
-      if (entry.offset === offset && entry.counterName === counterName) {
+      if (
+        entry.spineIndex === spineIndex &&
+        entry.offset === offset &&
+        entry.counterName === counterName
+      ) {
         return entry.expr;
       }
     }
@@ -1881,7 +2641,9 @@ export class CounterStore {
       pageScope,
       () => {
         const counters =
-          offset >= 0 ? this.getPageCountersForOffset(offset) : null;
+          offset >= 0
+            ? this.getPageCountersForOffset(spineIndex, offset)
+            : null;
         const values =
           (counters || this.currentPageCounters)[counterName] || [];
         return format(values);
@@ -1890,6 +2652,7 @@ export class CounterStore {
     );
     this.namedStringPageCounterExprMap[expr.key] = {
       expr,
+      spineIndex,
       offset,
       counterName,
       format,
@@ -1903,6 +2666,7 @@ export class CounterStore {
     transformedId: string,
   ) {
     this.targetCounterExprs.push({ name, expr, format, transformedId });
+    this.targetValueExprs.push(expr);
   }
 
   registerTargetTextExpr(
@@ -1911,6 +2675,7 @@ export class CounterStore {
     transformedId: string,
   ) {
     this.targetTextExprs.push({ pseudoElement, expr, transformedId });
+    this.targetValueExprs.push(expr);
   }
 
   getExprContentListener(): Vtree.ExprContentListener {
@@ -1930,14 +2695,11 @@ export class CounterStore {
         node.setAttribute("data-viv-leader-value", val);
         return node;
       } else if (expr.str.startsWith("running-element-")) {
-        const elemList =
-          val &&
-          document.querySelectorAll(`[${Base.ELEMENT_OFFSET_ATTR}="${val}"]`);
-        if (!elemList || elemList.length === 0) {
+        const runningElem = val && this.findRunningElement(val, document);
+        if (!runningElem) {
           return null;
         }
-        const lastElem = elemList[elemList.length - 1];
-        const clonedElem = lastElem.cloneNode(true) as HTMLElement;
+        const clonedElem = runningElem.cloneNode(true) as HTMLElement;
         this.fixPageCounterInRunningElement(clonedElem);
         clonedElem.style.position = "";
         clonedElem.style.visibility = "";
@@ -1981,6 +2743,26 @@ export class CounterStore {
     }
   }
 
+  /**
+   * Find the laid-out running element at the given element offset. Element
+   * offsets are numbered per source document while the pages of all source
+   * documents share the viewport document, so search only the pages of the
+   * current page's spine item (Issue #2232). The last match is used, which is
+   * the one in the page being laid out if it is there.
+   */
+  private findRunningElement(
+    offset: string,
+    document: Document,
+  ): Element | null {
+    if (!this.currentPage) {
+      return null;
+    }
+    const elemList = document.querySelectorAll(
+      `[${Base.SPINE_INDEX_ATTR}="${this.currentPage.spineIndex}"] [${Base.ELEMENT_OFFSET_ATTR}="${offset}"]`,
+    );
+    return elemList.length ? elemList[elemList.length - 1] : null;
+  }
+
   private fixPageCounterInRunningElement(runningElem: Element): void {
     const nodes = runningElem.querySelectorAll(`[${PAGE_COUNTER_ATTR}]`);
     for (const node of nodes) {
@@ -2011,8 +2793,61 @@ export class CounterStore {
   }
 
   finishLastPage(viewport: Vgen.Viewport) {
-    const nodes = viewport.root.querySelectorAll(`[${PAGES_COUNTER_ATTR}]`);
+    this.finishedPageCount = viewport.contentContainer.childElementCount;
+    this.finishedPagesStale = false;
+    this.writeFinalPageValues(viewport.root, this.finishedPageCount);
+  }
+
+  /**
+   * Write the values that finishLastPage() writes into a page laid out after
+   * the last page has been finished, e.g. a page laid out again for a
+   * target-counter() reference on it, which would otherwise keep the
+   * placeholder values (Issue #2310). If the number of pages has changed
+   * since then, write them into all pages, or, with `deferOtherPages`, only
+   * into this page and leave the other pages to updateFinishedPages(), e.g.
+   * while a sequence of pages is laid out again and the number of pages
+   * changes with each of them.
+   */
+  finishPageAfterLastPage(
+    viewport: Vgen.Viewport,
+    pageContainer: Element,
+    deferOtherPages = false,
+  ) {
+    if (this.finishedPageCount === null) {
+      return;
+    }
     const pages = viewport.contentContainer.childElementCount;
+    if (pages !== this.finishedPageCount) {
+      if (!deferOtherPages) {
+        this.finishLastPage(viewport);
+        return;
+      }
+      this.finishedPagesStale = true;
+    }
+    this.writeFinalPageValues(pageContainer, pages);
+  }
+
+  /**
+   * Write the final values into all pages if the number of pages has changed
+   * since finishLastPage(), e.g. after the pages deferred by
+   * finishPageAfterLastPage() have been laid out.
+   */
+  updateFinishedPages(viewport: Vgen.Viewport) {
+    if (
+      this.finishedPageCount !== null &&
+      (this.finishedPagesStale ||
+        viewport.contentContainer.childElementCount !== this.finishedPageCount)
+    ) {
+      this.finishLastPage(viewport);
+    }
+  }
+
+  /**
+   * Write the number of pages into counter(pages), and the final values of
+   * target-counter() and target-text() into running elements, in `root`.
+   */
+  private writeFinalPageValues(root: Element, pages: number) {
+    const nodes = root.querySelectorAll(`[${PAGES_COUNTER_ATTR}]`);
     for (const node of nodes) {
       const key = node.getAttribute(PAGES_COUNTER_ATTR);
       const i = this.pagesCounterExprs.findIndex((o) => o.expr.key === key);
@@ -2020,7 +2855,7 @@ export class CounterStore {
       node.textContent = this.pagesCounterExprs[i].format([pages]);
     }
 
-    const runningNodes = viewport.root.querySelectorAll(
+    const runningNodes = root.querySelectorAll(
       `[${TARGET_COUNTER_IN_RUNNING_ATTR}]`,
     );
 
@@ -2028,17 +2863,14 @@ export class CounterStore {
       const key = node.getAttribute(TARGET_COUNTER_ATTR);
       const expr = this.targetCounterExprs.find((o) => o.expr.key === key);
       if (expr && expr.transformedId) {
-        const counterValue = this.pageCountersById[expr.transformedId];
-        if (counterValue) {
-          const arr: number[] = counterValue[expr.name];
-          if (arr) {
-            node.textContent = expr.format(arr.at(-1));
-          }
+        const arr = this.getTargetCounterValues(expr.transformedId, expr.name);
+        if (arr) {
+          node.textContent = expr.format(arr.at(-1));
         }
       }
     }
 
-    const runningTextNodes = viewport.root.querySelectorAll(
+    const runningTextNodes = root.querySelectorAll(
       `[${TARGET_TEXT_IN_RUNNING_ATTR}]`,
     );
 
@@ -2048,33 +2880,123 @@ export class CounterStore {
       if (expr && expr.transformedId) {
         const text = this.pageTextById[expr.transformedId];
         if (text) {
-          node.textContent = text[expr.pseudoElement] ?? "";
+          node.textContent = this.getTargetTextValue(text, expr.pseudoElement);
         }
       }
     }
   }
 
   createLayoutConstraint(pageIndex: number): Layout.LayoutConstraint {
-    return new LayoutConstraint(this, pageIndex);
+    return new LayoutConstraint(
+      this,
+      pageIndex,
+      this.currentSpinePageOffset === null
+        ? null
+        : this.currentSpinePageOffset + pageIndex,
+    );
   }
 
-  moveTargetEarlierAfterPageBreak(id: string, pageIndex: number): boolean {
-    const oldPageIndex = this.pageIndicesById[id];
-    if (!oldPageIndex || pageIndex >= oldPageIndex.pageIndex) {
-      return true;
+  /**
+   * Apply the growth of preceding spine items to the recorded target pages:
+   * a target whose spine item now starts later has moved later. Only the
+   * growth that a recorded offset does not include yet is applied, since an
+   * offset also counts pending pages (Issue #2308).
+   */
+  updateTargetSpinePageOffsets(
+    getSpinePageOffset: (spineIndex: number) => number | null,
+  ): void {
+    const offsetsBySpine = new Map<number, number | null>();
+    for (const [id, offset] of this.targetSpinePageOffsets) {
+      const spineIndex = this.pageIndicesById[id]?.spineIndex;
+      if (spineIndex === undefined) {
+        continue;
+      }
+      if (!offsetsBySpine.has(spineIndex)) {
+        offsetsBySpine.set(spineIndex, getSpinePageOffset(spineIndex));
+      }
+      const newOffset = offsetsBySpine.get(spineIndex);
+      if (newOffset !== null && newOffset > offset) {
+        this.targetSpinePageOffsets.set(id, newOffset);
+        this.recordTargetMove(id, true);
+      }
     }
-    // Keep the anti-oscillation guarantee introduced by b0288a35: a target
-    // gets one earlier-page correction for a break that has already been
-    // satisfied, but cannot repeatedly alternate between earlier and later
-    // pages. Commit the correction at the point it is accepted so subsequent
-    // constraint checks use the new position instead of retrying indefinitely.
-    if (this.targetsMovedEarlierAfterPageBreak.has(id)) {
-      return false;
+  }
+
+  /**
+   * Set the index in the publication of the first page of the spine item
+   * whose page is laid out next, or null if it is not known (e.g. a preceding
+   * spine item is not laid out yet). Applies to the layout constraint of the
+   * page and to finishPage.
+   */
+  setCurrentSpinePageOffset(offset: number | null): void {
+    this.currentSpinePageOffset = offset;
+  }
+
+  /**
+   * Compare a page with the page on which the target was laid out last. A
+   * negative value means the page is earlier. The page indices in the
+   * publication are compared when both are known, since the target also moves
+   * when the page count of a preceding spine item changes (Issue #2308).
+   */
+  private compareWithTargetPage(
+    id: string,
+    pageIndex: number,
+    pagePosition: number | null,
+  ): number {
+    const targetPageIndex = this.pageIndicesById[id].pageIndex;
+    const targetSpinePageOffset = this.targetSpinePageOffsets.get(id);
+    if (pagePosition !== null && targetSpinePageOffset !== undefined) {
+      return pagePosition - (targetSpinePageOffset + targetPageIndex);
     }
-    this.targetsMovedEarlierAfterPageBreak.add(id);
-    this.pageIndicesById[id] = { ...oldPageIndex, pageIndex };
-    this.unresolveReferences(id);
-    return true;
+    return pageIndex - targetPageIndex;
+  }
+
+  /**
+   * Record that a target moved to a later or an earlier page. Moving a target
+   * changes its references, which can move it back: once it has moved later,
+   * it may move earlier only once more, then it is held so that it does not
+   * go back and forth between pages forever (b0288a35, Issues #2306, #2308).
+   * The layout constraint is not checked everywhere, e.g. not on an element
+   * after a forced break in a table cell (Issue #722), so a held target can
+   * still move earlier (Issue #2361).
+   */
+  private recordTargetMove(id: string, later: boolean): void {
+    if (later) {
+      this.targetsMovedLater.add(id);
+    } else if (this.targetsHeldAtPage.has(id)) {
+      this.targetsMovedDespiteHold.add(id);
+    } else if (this.targetsMovedLater.has(id)) {
+      this.targetsHeldAtPage.add(id);
+    }
+  }
+
+  /**
+   * Returns if a target moved to the page finished last, e.g. after it was
+   * held on another page, and clears the flag. The references to the target
+   * are to be resolved again even if the page has been processed
+   * (Issue #2355). Not for a target that has moved earlier while held, which
+   * would go back and forth between pages forever.
+   */
+  takeTargetMoved(): boolean {
+    const moved = this.targetMovedToPage;
+    this.targetMovedToPage = false;
+    return moved;
+  }
+
+  /**
+   * Returns if the target may be laid out on the page: not on a page earlier
+   * than its last page once it is held (see recordTargetMove).
+   */
+  allowTargetLayout(
+    id: string,
+    pageIndex: number,
+    pagePosition: number | null,
+  ): boolean {
+    return (
+      !this.pageIndicesById[id] ||
+      !this.targetsHeldAtPage.has(id) ||
+      this.compareWithTargetPage(id, pageIndex, pagePosition) >= 0
+    );
   }
 
   unresolveReferencesForTargets(targetIds: Iterable<string>): void {
@@ -2119,30 +3041,15 @@ class LayoutConstraint implements Layout.LayoutConstraint {
   constructor(
     public readonly counterStore: CounterStore,
     public readonly pageIndex: number,
+    public readonly pagePosition: number | null,
   ) {}
-
-  /** @override */
-  allowLayoutAfterPageBreak(nodeContext: Vtree.NodeContext): boolean {
-    if (this.allowLayout(nodeContext)) {
-      return true;
-    }
-    const id = this.getReferencedTargetId(nodeContext);
-    return (
-      !!id &&
-      this.counterStore.moveTargetEarlierAfterPageBreak(id, this.pageIndex)
-    );
-  }
 
   allowLayout(nodeContext: Vtree.NodeContext): boolean {
     const id = this.getReferencedTargetId(nodeContext);
-    if (!id) {
-      return true;
-    }
-    const pageIndex = this.counterStore.pageIndicesById[id];
-    if (!pageIndex) {
-      return true;
-    }
-    return this.pageIndex >= pageIndex.pageIndex;
+    return (
+      !id ||
+      this.counterStore.allowTargetLayout(id, this.pageIndex, this.pagePosition)
+    );
   }
 
   private getReferencedTargetId(nodeContext: Vtree.NodeContext): string | null {
@@ -2158,6 +3065,12 @@ class LayoutConstraint implements Layout.LayoutConstraint {
       (viewNode as Element).getAttribute("id") ||
       (viewNode as Element).getAttribute("name");
     if (!id) {
+      return null;
+    }
+    if (
+      this.counterStore.currentPage &&
+      !this.counterStore.currentPage.isReferenceTarget(viewNode as Element, id)
+    ) {
       return null;
     }
     if (

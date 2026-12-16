@@ -44,7 +44,7 @@ export interface LayoutProcessor {
     breakOnEdge: string | null,
     overflows: boolean,
     columnBlockSize: number,
-  ): Layout.BreakPosition;
+  ): Layout.EdgeBreakPosition;
 
   /**
    * process nodecontext at the start of a non inline element.
@@ -125,7 +125,7 @@ export class BlockLayoutProcessor implements LayoutProcessor {
     breakOnEdge: string | null,
     overflows: boolean,
     columnBlockSize: number,
-  ): Layout.BreakPosition {
+  ): Layout.EdgeBreakPosition {
     return new BreakPosition.EdgeBreakPosition(
       position.copy(),
       breakOnEdge,
@@ -157,17 +157,13 @@ export class BlockLayoutProcessor implements LayoutProcessor {
     if (!nodeContext.viewNode) {
       return;
     }
-    if (!nodeContext.viewNode.parentNode) {
+    // When a page float was laid out after the node context was taken, its
+    // anchor stands for it in the flow: clear from the anchor, or the
+    // content after the float stays on the page. (Issue #2328)
+    let node = LayoutHelper.viewNodeInFlow(nodeContext.viewNode);
+    if (!node.parentNode) {
       return;
     }
-    // Fix for issue #740
-    if (
-      nodeContext.shadowType === Vtree.ShadowType.ROOTLESS &&
-      LayoutHelper.isSpecialNodeContext(nodeContext)
-    ) {
-      return;
-    }
-    let node = nodeContext.viewNode;
     node = LayoutHelper.textSpacingWrapperOf(node) ?? node;
     const parentNode = node.parentNode;
     LayoutHelper.removeFollowingSiblings(parentNode, node);
@@ -193,7 +189,7 @@ export class BlockLayoutProcessor implements LayoutProcessor {
         !nodeContext.after);
     column.clearOverflownViewNodes(nodeContext, removeSelf);
     if (endOfColumn) {
-      column.layoutContext.processFragmentedBlockEdge(nodeContext);
+      column.layoutContext.processFragmentedBlockEdge(nodeContext, column);
     }
     RubyEmphasis.adjustAnnotationsForNodes([nodeContext], column.clientLayout);
     return true;

@@ -17,6 +17,7 @@
  * @fileoverview LayoutHelper - Helper functions of Layout.
  */
 import * as Base from "./base";
+import * as CssLogicalUtil from "./css-logical-util";
 import * as Display from "./display";
 import * as RangeClientRects from "./range-client-rects";
 import * as RubyEmphasis from "./ruby-emphasis";
@@ -86,17 +87,46 @@ export function setAsRootColumn(column: Vtree.Container): void {
  * in a column beyond the current one due to the browser's column breaking.
  *
  * @param rect - The client rectangle to check.
- * @param vertical - Whether the layout is vertical.
+ * @param writingMode - Writing mode; legacy booleans select vertical-rl or horizontal-tb.
  * @return the number of columns the end edge of the rectangle is after the current column.
  */
 export function checkIfBeyondColumnBreaks(
   rect: Vtree.ClientRect,
-  vertical: boolean,
+  writingMode: boolean | string,
 ): number {
+  const vertical =
+    typeof writingMode === "boolean"
+      ? writingMode
+      : CssLogicalUtil.isVertical(writingMode);
+
   const distance = vertical
-    ? rect.bottom
+    ? Math.max(Math.abs(rect.top), Math.abs(rect.bottom))
     : Math.max(Math.abs(rect.left), Math.abs(rect.right));
   return Math.round(distance / BIG_GAP);
+}
+
+/**
+ * Whether the node is in a table whose start the browser moved to a later
+ * column, i.e. beyond the column breaks of the column being laid out.
+ */
+export function isInTableMovedToLaterColumn(
+  node: Node | null,
+  clientLayout: Vtree.ClientLayout,
+  writingMode: boolean | string,
+): boolean {
+  for (
+    let element =
+      node?.nodeType === 1 ? (node as Element) : node?.parentElement;
+    element;
+    element = element.parentElement
+  ) {
+    const display = clientLayout.getElementComputedStyle(element).display;
+    if (display === "table" || display === "inline-table") {
+      const rect = clientLayout.getElementClientRects(element)[0];
+      return !!rect && checkIfBeyondColumnBreaks(rect, writingMode) > 0;
+    }
+  }
+  return false;
 }
 
 /**
@@ -109,32 +139,52 @@ export function checkIfBeyondColumnBreaks(
  * block-progression position.
  *
  * @param rect - The client rectangle to check.
- * @param vertical - Whether the layout is vertical.
+ * @param writingMode - Writing mode; legacy booleans select vertical-rl or horizontal-tb.
  * @return the number of columns the start edge of the rectangle is after the current column.
  */
 export function adjustRectForColumnBreaking(
   rect: Vtree.ClientRect,
-  vertical: boolean,
+  writingMode: boolean | string,
 ): number {
-  const columnOverEnd = checkIfBeyondColumnBreaks(rect, vertical);
+  const vertical =
+    typeof writingMode === "boolean"
+      ? writingMode
+      : CssLogicalUtil.isVertical(writingMode);
+  const blockReversed =
+    typeof writingMode === "boolean"
+      ? writingMode
+      : CssLogicalUtil.isBlockReversed(writingMode);
+
+  const columnOverEnd = checkIfBeyondColumnBreaks(rect, writingMode);
   if (columnOverEnd === 0) {
     return 0;
   }
   const distanceStart = vertical
-    ? rect.top
+    ? Math.min(Math.abs(rect.top), Math.abs(rect.bottom))
     : Math.min(Math.abs(rect.left), Math.abs(rect.right));
   const columnOverStart = Math.round(distanceStart / BIG_GAP);
   const shiftStart = columnOverStart * BIG_GAP;
   let shiftEnd = columnOverEnd * BIG_GAP;
   if (vertical) {
-    // vertical writing mode, columns are top to bottom
-    rect.top -= shiftStart;
-    rect.bottom -= shiftEnd;
-    if (rect.bottom < rect.top) {
-      rect.bottom += BIG_GAP;
+    const inlineSign = rect.top < -BIG_GAP / 2 ? -1 : 1;
+    if (inlineSign < 0) {
+      rect.bottom += shiftStart;
+      rect.top += shiftEnd;
+    } else {
+      rect.top -= shiftStart;
+      rect.bottom -= shiftEnd;
     }
-    rect.right -= shiftStart;
-    rect.left -= shiftEnd;
+    if (rect.bottom < rect.top) {
+      if (inlineSign < 0) rect.top -= BIG_GAP;
+      else rect.bottom += BIG_GAP;
+    }
+    if (blockReversed) {
+      rect.right -= shiftStart;
+      rect.left -= shiftEnd;
+    } else {
+      rect.left += shiftStart;
+      rect.right += shiftEnd;
+    }
   } else if (rect.left < -BIG_GAP / 2) {
     // columns are right to left
     rect.right += shiftStart;
@@ -165,10 +215,10 @@ export function adjustRectForColumnBreaking(
  */
 export function adjustRectsForColumnBreaking(
   rects: Vtree.ClientRect[],
-  vertical: boolean,
+  writingMode: boolean | string,
 ): void {
   for (let i = 0; i < rects.length; i++) {
-    adjustRectForColumnBreaking(rects[i], vertical);
+    adjustRectForColumnBreaking(rects[i], writingMode);
   }
 }
 
@@ -211,8 +261,13 @@ export function adjustTextRectsForLineHeight(
   rects: Vtree.ClientRect[],
   element: Element | null,
   clientLayout: Vtree.ClientLayout,
-  vertical: boolean,
+  writingMode: boolean | string,
 ): void {
+  const vertical =
+    typeof writingMode === "boolean"
+      ? writingMode
+      : CssLogicalUtil.isVertical(writingMode);
+
   if (!element || !rects.length) {
     return;
   }
@@ -256,9 +311,14 @@ export function adjustInlineRectsForLineHeight(
   rects: Vtree.ClientRect[],
   element: Element,
   clientLayout: Vtree.ClientLayout,
-  vertical: boolean,
+  writingMode: boolean | string,
 ): void {
-  RubyEmphasis.adjustRubyEndRects(rects, element, vertical);
+  const vertical =
+    typeof writingMode === "boolean"
+      ? writingMode
+      : CssLogicalUtil.isVertical(writingMode);
+
+  RubyEmphasis.adjustRubyEndRects(rects, element, writingMode);
   if (
     Base.mediaTags[element.localName] ||
     /^r(uby|[bt]c?)$/.test(element.localName)
@@ -337,10 +397,10 @@ function getLineBoxHeight(
 export function getElementClientRectAdjusted(
   clientLayout: Vtree.ClientLayout,
   element: Element,
-  vertical: boolean,
+  writingMode: boolean | string,
 ): Vtree.ClientRect {
   const rect = clientLayout.getElementClientRect(element);
-  const columnOver = adjustRectForColumnBreaking(rect, vertical);
+  const columnOver = adjustRectForColumnBreaking(rect, writingMode);
 
   if (columnOver > 0) {
     let style = clientLayout.getElementComputedStyle(element);
@@ -371,6 +431,73 @@ export function getElementClientRectAdjusted(
     }
   }
   return rect;
+}
+
+/**
+ * The edge of a break before a block-level box that the browser's column
+ * breaking has moved to a later column as a whole: a monolithic box that does
+ * not fit in the rest of the column, including one that starts exactly at
+ * the end of the column. The client rect of such a box is in that column, so
+ * its block-start edge is measured as overflowing, while the break before it
+ * leaves only the preceding content in the column. Returns the block-end edge
+ * of the preceding in-flow block-level sibling, where the box would start in
+ * the column, or NaN when the box is in the current column or there is no
+ * such sibling (e.g., the box is the first child, or text, an inline-level
+ * box, whose line box is not measured here, or an element without a box of
+ * its own, such as `display: contents`, comes before it). (Issue #2298)
+ */
+export function calculateEdgeBeforeBoxInLaterColumn(
+  element: Element | null,
+  clientLayout: Vtree.ClientLayout,
+  writingMode: boolean | string,
+): number {
+  if (
+    element?.nodeType !== 1 ||
+    adjustRectForColumnBreaking(
+      clientLayout.getElementClientRect(element),
+      writingMode,
+    ) === 0
+  ) {
+    return NaN;
+  }
+  const whitespace = element.parentElement
+    ? VtreeImpl.whitespaceFromPropertyValue(
+        clientLayout.getElementComputedStyle(element.parentElement).whiteSpace,
+      )
+    : null;
+  let prev = element.previousSibling;
+  while (prev && !(prev.nodeType === 1 && !isOutOfFlow(prev))) {
+    if (prev.nodeType === 3 && !VtreeImpl.canIgnore(prev, whitespace)) {
+      // Text before the box, including a no-break space or white space
+      // preserved by `white-space`, which is on a line.
+      return NaN;
+    }
+    prev = prev.previousSibling;
+  }
+  if (
+    !prev ||
+    // Not an inline-level box, nor an element without a box of its own
+    // (`display: contents`), whose client rect does not give the edge.
+    !Display.isBlockLevel(
+      clientLayout.getElementComputedStyle(prev as Element).display,
+    )
+  ) {
+    return NaN;
+  }
+  const rect = getElementClientRectAdjusted(
+    clientLayout,
+    prev as Element,
+    writingMode,
+  );
+  const vertical =
+    typeof writingMode === "boolean"
+      ? writingMode
+      : CssLogicalUtil.isVertical(writingMode);
+  const blockReversed =
+    typeof writingMode === "boolean"
+      ? writingMode
+      : CssLogicalUtil.isBlockReversed(writingMode);
+  return vertical ? (blockReversed ? rect.left : rect.right) : rect.bottom;
 }
 
 /**
@@ -482,16 +609,20 @@ export function fixOverflowAtForcedColumnBreak(node: Node): void {
       nonRootMultiColumn,
     );
   const { writingMode, direction, columnGap, fontSize } = multiColumnStyle;
-  const vertical =
-    writingMode === "vertical-rl" || writingMode === "vertical-lr";
-  const isRtl = direction === "rtl";
+  const vertical = CssLogicalUtil.isVertical(writingMode);
+  const isRtl = CssLogicalUtil.isInlineReversed(
+    writingMode,
+    direction === "rtl",
+  );
   const halfGap = (parseFloat(columnGap) || parseFloat(fontSize) || 16) / 2;
 
   // Check if the element is overflowing the multi-column box
   const multiColumnRect = nonRootMultiColumn.getBoundingClientRect();
   const elementRect = element.getBoundingClientRect();
   const columnOverflow = vertical
-    ? elementRect.top > multiColumnRect.bottom + halfGap
+    ? isRtl
+      ? elementRect.bottom < multiColumnRect.top - halfGap
+      : elementRect.top > multiColumnRect.bottom + halfGap
     : isRtl
       ? elementRect.right < multiColumnRect.left - halfGap
       : elementRect.left > multiColumnRect.right + halfGap;
@@ -520,7 +651,7 @@ export function checkRootColumnOverflow(column: Layout.Column): number {
   if (!rect) {
     return 0;
   }
-  const columnOver = checkIfBeyondColumnBreaks(rect, column.vertical);
+  const columnOver = checkIfBeyondColumnBreaks(rect, column.writingMode);
   return columnOver;
 }
 
@@ -616,14 +747,115 @@ export function fixAutoFillMultiColumnBoxes(column: Layout.Column): void {
 }
 
 /**
+ * Display the header and footer groups (`thead`, `tfoot`) of the tables in
+ * non-root multi-column elements in the container as row groups. When
+ * printing, Chromium repeats them in each column of a multi-column element,
+ * which it does not on screen, so the PDF output differed from the viewer and
+ * from the layout (Issue #2362). Vivliostyle repeats them itself at the page
+ * breaks it makes, not at the column breaks of a non-root multi-column
+ * element, which the browser makes. This runs at the end of the layout of a
+ * column, so it covers every way a table is laid out or built.
+ */
+export function displayTableHeadersAndFootersAsRowGroups(
+  container: Element,
+): void {
+  const tables = new Set<Element>();
+  container.querySelectorAll("thead, tfoot").forEach((group) => {
+    const table = group.parentElement;
+    if (table && !tablesWithHeaderAndFooterChecked.has(table)) {
+      tables.add(table);
+    }
+  });
+  tables.forEach((table) => {
+    tablesWithHeaderAndFooterChecked.add(table);
+    displayTableHeaderAndFooterAsRowGroups(table);
+  });
+}
+
+/**
+ * The tables already checked by displayTableHeadersAndFootersAsRowGroups().
+ * A column is laid out once per flow chunk, and the tables laid out by an
+ * earlier chunk are complete, so they are not checked again.
+ */
+const tablesWithHeaderAndFooterChecked = new WeakSet<Element>();
+
+/**
+ * Display the `thead` and `tfoot` of a table in a non-root multi-column
+ * element as row groups where a row group displays them at the same place:
+ * a `thead` displayed before all rows and a `tfoot` after them, when no other
+ * header or footer group would take their place. Tables with text directly
+ * in them, which makes anonymous rows (e.g. in XHTML), or with a child of
+ * `display: contents`, whose children may be rows or groups, are left
+ * unchanged.
+ */
+function displayTableHeaderAndFooterAsRowGroups(table: Element): void {
+  // Check the inline styles of the ancestors before any computed style.
+  if (!findAncestorNonRootMultiColumn(table)) {
+    return;
+  }
+  const view = table.ownerDocument.defaultView;
+  const tableDisplay = view?.getComputedStyle(table).display;
+  if (
+    (tableDisplay !== "table" && tableDisplay !== "inline-table") ||
+    Array.from(table.childNodes).some(
+      (node) => node.nodeType === Node.TEXT_NODE && !VtreeImpl.canIgnore(node),
+    )
+  ) {
+    return;
+  }
+  const children = Array.from(table.children);
+  const displays = children.map(
+    (child) => view?.getComputedStyle(child).display,
+  );
+  if (displays.includes("contents")) {
+    return;
+  }
+  children.forEach((child, index) => {
+    let display: string;
+    let siblingDisplays: string[];
+    if (child.localName === "thead") {
+      display = "table-header-group";
+      siblingDisplays = displays.slice(0, index);
+    } else if (child.localName === "tfoot") {
+      display = "table-footer-group";
+      siblingDisplays = displays.slice(index + 1);
+    } else {
+      return;
+    }
+    if (
+      displays[index] === display &&
+      displays.every((other, i) => i === index || other !== display) &&
+      siblingDisplays.every(
+        (other) =>
+          other === "table-caption" ||
+          other === "table-column-group" ||
+          other === "table-column" ||
+          other === "none",
+      )
+    ) {
+      Base.setCSSProperty(child, "display", "table-row-group");
+    }
+  });
+}
+
+/**
  * Measure the line containing a BR or an out-of-flow element's static anchor,
  * using the containing inline's font rather than the positioned box's size.
  */
 function calculateInlineAnchorEdge(
   element: Element,
   clientLayout: Vtree.ClientLayout,
-  vertical: boolean,
+  writingMode: boolean | string,
 ): number {
+  const vertical =
+    typeof writingMode === "boolean"
+      ? writingMode
+      : CssLogicalUtil.isVertical(writingMode);
+  const blockReversed =
+    typeof writingMode === "boolean"
+      ? writingMode
+      : CssLogicalUtil.isBlockReversed(writingMode);
+
   const marker = element.ownerDocument.createElement("span");
   element.before(marker);
   const markerRect = clientLayout.getElementClientRect(marker);
@@ -633,14 +865,18 @@ function calculateInlineAnchorEdge(
     (markerRect.right > markerRect.left || markerRect.bottom > markerRect.top)
   ) {
     const rects = [markerRect];
-    adjustRectsForColumnBreaking(rects, vertical);
+    adjustRectsForColumnBreaking(rects, writingMode);
     adjustTextRectsForLineHeight(
       rects,
       element.parentElement,
       clientLayout,
       vertical,
     );
-    const edge = vertical ? rects[0].left : rects[0].bottom;
+    const edge = vertical
+      ? blockReversed
+        ? rects[0].left
+        : rects[0].right
+      : rects[0].bottom;
     if (Number.isFinite(edge)) {
       return edge;
     }
@@ -658,8 +894,17 @@ export function calculateEdge(
   nodeContext: Vtree.NodeContext,
   clientLayout: Vtree.ClientLayout,
   extraOffset: number,
-  vertical: boolean,
+  writingMode: boolean | string,
 ): number {
+  const vertical =
+    typeof writingMode === "boolean"
+      ? writingMode
+      : CssLogicalUtil.isVertical(writingMode);
+  const blockReversed =
+    typeof writingMode === "boolean"
+      ? writingMode
+      : CssLogicalUtil.isBlockReversed(writingMode);
+
   const node = nodeContext.viewNode;
   if (!node) {
     return NaN;
@@ -685,15 +930,17 @@ export function calculateEdge(
     const element = outOfFlowContext.viewNode as HTMLElement;
     const style = element.style;
     const blockStart =
-      (vertical ? style.right : style.top) || style.insetBlockStart;
+      (vertical ? (blockReversed ? style.right : style.left) : style.top) ||
+      style.insetBlockStart;
     const blockEnd =
-      (vertical ? style.left : style.bottom) || style.insetBlockEnd;
+      (vertical ? (blockReversed ? style.left : style.right) : style.bottom) ||
+      style.insetBlockEnd;
     if (
       style.position === "absolute" &&
       (!blockStart || blockStart === "auto") &&
       (!blockEnd || blockEnd === "auto")
     ) {
-      return calculateInlineAnchorEdge(element, clientLayout, vertical);
+      return calculateInlineAnchorEdge(element, clientLayout, writingMode);
     }
     return NaN;
   }
@@ -727,7 +974,7 @@ export function calculateEdge(
     if (element.localName === "br") {
       // Use the line-height-adjusted marker so a fitting line does not leave
       // its BR on the next page as an extra blank line. (Issue #2163)
-      return calculateInlineAnchorEdge(element, clientLayout, vertical);
+      return calculateInlineAnchorEdge(element, clientLayout, writingMode);
     }
     if (nodeContext.after || !nodeContext.inline) {
       if (
@@ -744,7 +991,7 @@ export function calculateEdge(
       const cbox = getElementClientRectAdjusted(
         clientLayout,
         element,
-        vertical,
+        writingMode,
       );
       if (
         cbox.left === 0 &&
@@ -763,25 +1010,35 @@ export function calculateEdge(
             // their bounding rectangle, which would collapse several lines
             // to a single line-height.
             const rects = clientLayout.getElementClientRects(element);
-            adjustRectsForColumnBreaking(rects, vertical);
+            adjustRectsForColumnBreaking(rects, writingMode);
             adjustInlineRectsForLineHeight(
               rects,
               element,
               clientLayout,
-              vertical,
+              writingMode,
             );
             if (rects.length) {
               return vertical
-                ? Math.min(...rects.map((rect) => rect.left))
+                ? blockReversed
+                  ? Math.min(...rects.map((rect) => rect.left))
+                  : Math.max(...rects.map((rect) => rect.right))
                 : Math.max(...rects.map((rect) => rect.bottom));
             }
           }
           const allowance = nodeContext.inline
             ? 0
-            : RubyEmphasis.blockEndAllowance(element, clientLayout, vertical);
-          return vertical ? cbox.left + allowance : cbox.bottom - allowance;
+            : RubyEmphasis.blockEndAllowance(
+                element,
+                clientLayout,
+                writingMode,
+              );
+          return vertical
+            ? blockReversed
+              ? cbox.left + allowance
+              : cbox.right - allowance
+            : cbox.bottom - allowance;
         } else {
-          return vertical ? cbox.right : cbox.top;
+          return vertical ? (blockReversed ? cbox.right : cbox.left) : cbox.top;
         }
       }
     }
@@ -805,13 +1062,13 @@ export function calculateEdge(
     );
 
     // Adjust boxes' positions for column breaking
-    adjustRectsForColumnBreaking(boxes, vertical);
+    adjustRectsForColumnBreaking(boxes, writingMode);
 
     // Measure the character edge with the line box instead of the glyph box
     // when the line-height is smaller than the font's ascent + descent.
     // (Issue #2163)
     adjustTextRectsForLineHeight(boxes, element, clientLayout, vertical);
-    RubyEmphasis.adjustRubyEndRects(boxes, element, vertical);
+    RubyEmphasis.adjustRubyEndRects(boxes, element, writingMode);
 
     // Prefer non-zero-area rects for stable edge calculation.
     // Fallback to block-direction-only rects only in preformatted contexts
@@ -840,7 +1097,9 @@ export function calculateEdge(
       return NaN;
     }
     if (vertical) {
-      edge = Math.min(...boxes.map((box) => box.left));
+      edge = blockReversed
+        ? Math.min(...boxes.map((box) => box.left))
+        : Math.max(...boxes.map((box) => box.right));
     } else {
       edge = Math.max(...boxes.map((box) => box.bottom));
     }
@@ -851,8 +1110,13 @@ export function calculateEdge(
 export function getElementHeight(
   element: Element,
   column: Layout.Column,
-  vertical: boolean,
+  writingMode: boolean | string,
 ): number {
+  const vertical =
+    typeof writingMode === "boolean"
+      ? writingMode
+      : CssLogicalUtil.isVertical(writingMode);
+
   const usingBrowserColumnBreaking = isUsingBrowserColumnBreaking(column);
   if (usingBrowserColumnBreaking) {
     unsetBrowserColumnBreaking(column);
@@ -903,6 +1167,30 @@ export function removeFollowingSiblings(
 }
 
 /**
+ * The anchors that replaced the view nodes of page floats in the flow, keyed
+ * by the removed view nodes.
+ */
+const pageFloatAnchors = new WeakMap<Node, Element>();
+
+/**
+ * Records that the anchor replaced the view node of a page float, which is
+ * removed from the flow.
+ */
+export function setPageFloatAnchor(viewNode: Node, anchor: Element): void {
+  pageFloatAnchors.set(viewNode, anchor);
+}
+
+/**
+ * The node in the flow for the view node: the anchor of a page float whose
+ * view node was removed from the flow, or the view node itself. A node
+ * context taken before the float was laid out, e.g. the start of a column,
+ * still has the removed view node. (Issue #2328)
+ */
+export function viewNodeInFlow(viewNode: Element | Text): Element | Text {
+  return (!viewNode.parentNode && pageFloatAnchors.get(viewNode)) || viewNode;
+}
+
+/**
  * Marks an element as "special". It should not be used in bbox calculations.
  */
 export const SPECIAL_ATTR = "data-adapt-spec";
@@ -916,6 +1204,22 @@ export function isOutOfFlow(node: Node | null): boolean {
   const e = node as HTMLElement;
   if (isSpecial(e)) return true;
   return isCssOutOfFlow(node);
+}
+
+/**
+ * Check if element is `position: absolute` or `fixed` and not a CSS float,
+ * which `Column.layoutFloat()` also makes `position: absolute` and marks with
+ * `data-viv-float`. Unlike a block-level box, such an element does not end
+ * the line it is in: inline content after it continues the line.
+ */
+export function isPositionedOutOfFlow(node: Node | null): boolean {
+  if (!(node?.nodeType === 1)) return false;
+  const e = node as HTMLElement;
+  const position = e.style?.position;
+  return (
+    (position === "absolute" || position === "fixed") &&
+    !e.hasAttribute("data-viv-float")
+  );
 }
 
 /**
@@ -960,18 +1264,43 @@ export function isSpecialInlineDisplay(display: string): boolean {
   );
 }
 
+/**
+ * Whether the node context is an atomic inline, such as an inline-block, or an
+ * inline with an orthogonal writing mode. Its content must not be broken.
+ */
+function isSpecialInlineNodeContext(nodeContext: Vtree.NodeContext): boolean {
+  return (
+    (nodeContext.display !== "inline" ||
+      nodeContext.vertical !== nodeContext.parent?.vertical) &&
+    Display.isInlineLevel(nodeContext.display)
+  );
+}
+
 export function findAncestorSpecialInlineNodeContext(
   nodeContext: Vtree.NodeContext,
 ): Vtree.ElementNodeContext | null {
   for (let p = nodeContext.parent; p; p = p.parent) {
-    if (
-      (p.display !== "inline" || p.vertical !== p.parent?.vertical) &&
-      Display.isInlineLevel(p.display)
-    ) {
+    if (isSpecialInlineNodeContext(p)) {
       return VtreeImpl.asElementNodeContext(p);
     }
   }
   return null;
+}
+
+/**
+ * Returns the outermost atomic inline (see `findAncestorSpecialInlineNodeContext`)
+ * that is the node context itself or one of its ancestors.
+ */
+export function findOutermostSpecialInlineNodeContext(
+  nodeContext: Vtree.NodeContext,
+): Vtree.ElementNodeContext | null {
+  let found: Vtree.NodeContext | null = null;
+  for (let nc: Vtree.NodeContext | null = nodeContext; nc; nc = nc.parent) {
+    if (isSpecialInlineNodeContext(nc)) {
+      found = nc;
+    }
+  }
+  return found && VtreeImpl.asElementNodeContext(found);
 }
 
 export function textSpacingWrapperOf(node: Element | Text): Element | null {

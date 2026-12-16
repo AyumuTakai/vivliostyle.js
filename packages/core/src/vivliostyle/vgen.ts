@@ -48,6 +48,7 @@ import * as SemanticFootnote from "./semantic-footnote";
 import * as TaskUtil from "./task-util";
 import * as Urls from "./urls";
 import * as Vtree from "./vtree";
+import * as WhiteSpaceTrim from "./white-space-trim";
 import * as Layout from "./layout";
 import { XmlDoc } from "./types";
 
@@ -64,19 +65,103 @@ const xhtmlElementsRenderedAsDiv = new Set([
   "title",
 ]);
 
-function hasCurrentFontRelativeLength(value: Css.Val): boolean {
-  class Visitor extends Css.Visitor {
-    found = false;
+/**
+ * Whether resolving the font size needs the metrics of the font (and thus its
+ * properties, which are read from the computed style).
+ */
+function usesFontMetrics(fontSize: Css.Numeric): boolean {
+  return /^(ex|cap|ch|ic)$/.test(fontSize.unit);
+}
 
-    override visitNumeric(numeric: Css.Numeric): Css.Val | null {
-      this.found ||= /^(em|ex|cap|ch|ic)$/i.test(numeric.unit);
-      return null;
-    }
+const currentFontRelativeUnitPattern = /^(em|ex|cap|ch|ic)$/i;
+
+class CurrentFontRelativeLengthVisitor extends Css.Visitor {
+  found = false;
+
+  override visitNumeric(numeric: Css.Numeric): Css.Val | null {
+    this.found ||= currentFontRelativeUnitPattern.test(numeric.unit);
+    return null;
   }
-  const visitor = new Visitor();
+}
+
+function hasCurrentFontRelativeLength(value: Css.Val): boolean {
+  // This is checked for every property of every element, and most values are
+  // a single length or keyword. Only lists and functions contain values that
+  // Css.Visitor visits.
+  if (value instanceof Css.Numeric) {
+    return currentFontRelativeUnitPattern.test(value.unit);
+  }
+  if (!(
+    value instanceof Css.SpaceList ||
+    value instanceof Css.CommaList ||
+    value instanceof Css.Func
+  )) {
+    return false;
+  }
+  const visitor = new CurrentFontRelativeLengthVisitor();
   value.visit(visitor);
   return visitor.found;
 }
+
+/**
+ * Scales the lengths in units of the current font (em, ex, cap, ch, ic) that
+ * the browser resolves, to undo the font-size adjustment by layoutUnitAdj.
+ * Without this, a box sized with such a unit shrinks with the adjusted font
+ * and loses the room the adjustment makes for the text, e.g. 20 characters in
+ * a `20ic` box wrap. (Issue #1590)
+ *
+ * `em` resolves against the adjusted font size itself, while the other units
+ * resolve against the font metrics, which the browser may take from a smaller
+ * font size, so each unit has its own factor.
+ */
+class FontSizeAdjustmentCompensator extends Css.FilterVisitor {
+  scaledNegative = false;
+
+  constructor(private readonly getFactor: (unit: string) => number) {
+    super();
+  }
+
+  override visitNumeric(numeric: Css.Numeric): Css.Val {
+    const unit = numeric.unit.toLowerCase();
+    const factor = /^(em|ex|cap|ch|ic)$/.test(unit) ? this.getFactor(unit) : 1;
+    if (factor === 1) {
+      return numeric;
+    }
+    this.scaledNegative ||= numeric.num < 0;
+    return new Css.AnyToken(`calc(${numeric.toString()} * ${factor})`);
+  }
+}
+
+/**
+ * Whether a font-size declaration of a view element carries the font-size
+ * adjustment by layoutUnitAdj: true for a generated
+ * `calc(<length> - var(--viv-layoutUnitAdj))`, null for a value that takes
+ * the adjustment of the parent font size along (a percentage, a relative unit
+ * or keyword, or a CSS-wide value that means inheritance), and false for any
+ * other value, e.g. `clamp(16px, 16px, 16px)`, which is not adjusted.
+ * (Issue #1590)
+ */
+function fontSizeCarriesAdjustment(declaration: string): boolean | null {
+  if (/-\s*var\(--viv-layoutUnitAdj\)\s*\)\s*$/.test(declaration)) {
+    return true;
+  }
+  if (
+    /^(inherit|unset)$/i.test(declaration.trim()) ||
+    /%|\d(em|ex|cap|ch|ic|lh)\b|\b(larger|smaller)\b/i.test(declaration)
+  ) {
+    return null;
+  }
+  return false;
+}
+
+/**
+ * The view elements whose font-size declaration looks as if it took the
+ * adjustment of the parent font size along (see fontSizeCarriesAdjustment()),
+ * but resolves to a length that the adjustment does not change, e.g.
+ * `clamp(16px, 1em, 24px)` with a 16px parent, whose 16px minimum wins.
+ * (Issue #1590)
+ */
+const fontSizesWithoutParentAdjustment = new WeakSet<Element>();
 
 function getWebKitMarkerListStyleType(markerContent: Css.Val): Css.Str | null {
   if (markerContent instanceof Css.Str) {
@@ -184,6 +269,77 @@ export interface StylerProducer {
   getStylerForDoc(xmldoc: XmlDoc.XMLDocHolder): CssStyler.AbstractStyler;
 }
 
+/**
+ * Returns whether a percentage block size of the element resolves, i.e. the
+ * block sizes of its containing blocks up to the column are definite as
+ * specified lengths or resolving percentages. Other block sizes, e.g. auto
+ * or max-content, are treated as indefinite.
+ */
+function isPercentageBlockSizeDefinite(
+  elem: Element,
+  blockSizeP: string,
+  columnElement: Element,
+): boolean {
+  let parent = elem.parentElement;
+  for (; parent && parent !== columnElement; parent = parent.parentElement) {
+    // Boxless and non-atomic inline ancestors are not containing blocks.
+    const display =
+      parent.ownerDocument.defaultView?.getComputedStyle(parent).display ?? "";
+    if (/^(contents|inline|ruby(-.*)?)$/.test(display)) {
+      continue;
+    }
+    const size = Base.getCSSProperty(parent, blockSizeP);
+    if (!size.includes("%")) {
+      return /\d/.test(size) && !/content/.test(size);
+    }
+  }
+  // The column has a definite block size.
+  return !!parent;
+}
+
+let wrapBeforeAfterSupported: boolean | undefined;
+
+/**
+ * Whether the browser supports the `wrap-before` and `wrap-after` properties.
+ * Where it does not, they are not passed to the browser, but polyfilled for
+ * inline boxes by ViewFactory.applyWrapBeforeAfter().
+ */
+function supportsWrapBeforeAfter(): boolean {
+  wrapBeforeAfterSupported ??= Base.checkIfPropertySupported("", "wrap-before");
+  return wrapBeforeAfterSupported;
+}
+
+/**
+ * The polyfilled `wrap-before` or `wrap-after` value: "avoid" for `avoid` and
+ * `avoid-line`, "line" for `line`, or null for the others (`auto`, and
+ * `avoid-flex` and `flex`, which apply to flex items only).
+ */
+function getPolyfilledWrapValue(value: Css.Val | undefined): string | null {
+  switch (value instanceof Css.Ident ? value.name.toLowerCase() : null) {
+    case "avoid":
+    case "avoid-line":
+      return "avoid";
+    case "line":
+      return "line";
+    default:
+      return null;
+  }
+}
+
+// Inline-level elements that are atomic, or have no content of their own,
+// even with `display: inline`
+const atomicInlineTags = new Set([
+  ...Object.keys(Base.mediaTags),
+  "br",
+  "button",
+  "input",
+  "meter",
+  "progress",
+  "select",
+  "textarea",
+  "wbr",
+]);
+
 export class ViewFactory
   extends Base.SimpleEventTarget
   implements Vtree.LayoutContext
@@ -248,6 +404,19 @@ export class ViewFactory
     super();
     this.document = viewport.document;
     this.exprContentListener = styler.counterListener.getExprContentListener();
+    if (!styler.validatorSet.whiteSpaceTrimUsed) {
+      const inlineUsage = WhiteSpaceTrim.getInlineWhiteSpaceTrimUsage(
+        xmldoc?.document,
+      );
+      if (inlineUsage === "used") {
+        // Also catch trim values in inline style attributes up front, so view
+        // generation can skip all trimming work when the document does not
+        // use white-space-trim.
+        styler.validatorSet.whiteSpaceTrimUsed = true;
+      } else if (inlineUsage === "deferred") {
+        styler.validatorSet.whiteSpaceTrimDeferred = true;
+      }
+    }
   }
 
   /** @override */
@@ -668,7 +837,7 @@ export class ViewFactory
       const url =
         templateURLVal instanceof Css.URL
           ? templateURLVal.url
-          : Base.resolveURL("user-agent.xml#footnote", Base.resourceBaseURL);
+          : `${Base.userAgentXmlURL}#footnote`;
       shadow = await this.createRefShadow(
         url,
         Vtree.ShadowType.ROOTLESS,
@@ -694,7 +863,9 @@ export class ViewFactory
         xmldoc = shadowContext.parentShadow?.xmldoc ?? this.xmldoc;
       }
       if (href) {
-        href = Base.resolveReferenceURL(href, xmldoc.url);
+        href = href.startsWith("#")
+          ? Base.resolveReferenceURL(href, xmldoc.url)
+          : xmldoc.resolveURL(href);
         shadow = await this.createRefShadow(
           href,
           Vtree.ShadowType.ROOTED,
@@ -705,10 +876,7 @@ export class ViewFactory
       }
     }
     if (computedStyle["display"] === Css.ident.table_cell) {
-      const url = Base.resolveURL(
-        "user-agent.xml#table-cell",
-        Base.resourceBaseURL,
-      );
+      const url = `${Base.userAgentXmlURL}#table-cell`;
       shadow = await this.createRefShadow(
         url,
         Vtree.ShadowType.ROOTLESS,
@@ -737,15 +905,15 @@ export class ViewFactory
   }
 
   /**
-   * @return vertical
+   * @return used writing mode
    */
   computeStyle(
-    vertical: boolean,
+    inheritedWritingMode: string,
     rtl: boolean,
     style: CssCascade.ElementStyle,
     computedStyle: { [key: string]: Css.Val },
     cascadedMargins?: { [key: string]: CssCascade.CascadeValue },
-  ): boolean {
+  ): string {
     const context = this.context;
     const cascMap = CssCascade.flattenCascadedStyle(
       style,
@@ -782,8 +950,13 @@ export class ViewFactory
         cascMap["direction"] = rootDirection;
       }
     }
-    const verticalParent = vertical;
-    vertical = CssCascade.isVertical(cascMap, context, vertical);
+    const verticalParent = inheritedWritingMode !== "horizontal-tb";
+    const writingMode = CssCascade.resolveWritingMode(
+      cascMap,
+      context,
+      inheritedWritingMode,
+    );
+    const vertical = writingMode !== "horizontal-tb";
     // When writing-mode is propagated from the body element to the root
     // element as a used value (CSS Writing Modes spec), the root element's
     // used writing mode is the propagated one although its computed style is
@@ -791,7 +964,7 @@ export class ViewFactory
     // body element is not treated as a writing-mode change (which would
     // cause the vertical-in-horizontal treatment (Issue #1264), e.g.,
     // `inline-size: auto` becoming `max-content`). (Issue #1122 follow-up)
-    let usedVertical = vertical;
+    let usedWritingMode = writingMode;
     if (isRoot && !vertical) {
       const rootWritingModeCasc = this.styler.rootStyle[
         "writing-mode"
@@ -800,14 +973,135 @@ export class ViewFactory
         rootWritingModeCasc &&
         this.styler.bodyPropagatedStyle["writing-mode"] === rootWritingModeCasc
       ) {
-        usedVertical = CssCascade.isVertical(
+        usedWritingMode = CssCascade.resolveWritingMode(
           { "writing-mode": rootWritingModeCasc },
           context,
-          vertical,
+          writingMode,
         );
       }
     }
     const verticalChanged = !isRoot && vertical !== verticalParent;
+    // Only use the page-area fallback when the containing block does not
+    // supply the orthogonal inline size. A definite size must remain under
+    // browser control, including percentage resolution and available space
+    // after margins. (Issue #1264)
+    let useOrthogonalFallback = false;
+    if (verticalChanged) {
+      const inlineSizeName = vertical ? "height" : "width";
+      const displays = new Map<HTMLElement, string>();
+      const getDisplay = (element: HTMLElement): string => {
+        let display = displays.get(element);
+        if (display === undefined) {
+          display = element.style?.display ?? "";
+          if (
+            /^(inline|ruby|ruby-base|ruby-text|ruby-base-container|ruby-text-container)$/.test(
+              display,
+            )
+          ) {
+            // Orthogonal inline boxes can be inline-blockified even though
+            // their specified view style still says display:inline.
+            display =
+              element.ownerDocument.defaultView?.getComputedStyle(element)
+                .display || display;
+          }
+          displays.set(element, display);
+        }
+        return display;
+      };
+      const findContainingBlock = (
+        element: HTMLElement | null,
+      ): HTMLElement | null => {
+        // Boxless and non-atomic inline ancestors do not establish the
+        // containing block for these block-level orthogonal flow roots.
+        while (
+          element &&
+          element !== this.viewRoot &&
+          /^(contents|inline|ruby|ruby-base|ruby-text|ruby-base-container|ruby-text-container)$/.test(
+            getDisplay(element),
+          )
+        ) {
+          element = element.parentElement;
+        }
+        return element === this.viewRoot ? null : element;
+      };
+      const containingBlock = findContainingBlock(
+        this.nodeContext?.parent?.viewNode as HTMLElement,
+      );
+      const isFlexOrGrid = (element: HTMLElement | null): boolean =>
+        !!element &&
+        element !== this.viewRoot &&
+        /^(inline-)?(grid|flex)$/.test(getDisplay(element));
+      const hasLayoutSizing = (element: HTMLElement): boolean =>
+        isFlexOrGrid(element) ||
+        isFlexOrGrid(findContainingBlock(element.parentElement));
+      // Cache all four states per element for this decision. Percentage and
+      // ratio dependencies otherwise revisit the same ancestors exponentially.
+      const definiteSizes = new Map<HTMLElement, Map<string, boolean>>();
+      const hasDefiniteSize = (
+        element: HTMLElement | null,
+        dimension: "width" | "height",
+        allowAspectRatio = true,
+      ): boolean => {
+        if (!element || element === this.viewRoot) {
+          return false;
+        }
+        const key = `${dimension}:${allowAspectRatio}`;
+        let cached = definiteSizes.get(element);
+        const cachedValue = cached?.get(key);
+        if (cachedValue !== undefined) {
+          return cachedValue;
+        }
+        if (!cached) {
+          cached = new Map();
+          definiteSizes.set(element, cached);
+        }
+        const style = element.style;
+        const size = style?.[dimension] ?? "";
+        let definite = hasLayoutSizing(element);
+        if (!definite && size.includes("%")) {
+          // An unresolved percentage behaves as auto, so a preferred ratio
+          // may still supply this axis from a definite opposite dimension.
+          definite = hasDefiniteSize(
+            findContainingBlock(element.parentElement),
+            dimension,
+          );
+        } else if (
+          !definite &&
+          size &&
+          !/^(auto|min-content|max-content|fit-content|stretch|inherit|initial|unset|revert)/.test(
+            size,
+          )
+        ) {
+          definite = true;
+        }
+        if (!definite && allowAspectRatio) {
+          const components = (style?.aspectRatio ?? "")
+            .replace(/\bauto\b/g, "")
+            .trim()
+            .split("/");
+          const numerator = Number(components[0]);
+          const denominator =
+            components.length === 1 ? 1 : Number(components[1]);
+          // Degenerate ratios behave as auto and supply no preferred size.
+          definite =
+            numerator > 0 &&
+            Number.isFinite(numerator) &&
+            denominator > 0 &&
+            Number.isFinite(denominator) &&
+            hasDefiniteSize(
+              element,
+              dimension === "height" ? "width" : "height",
+              false,
+            );
+        }
+        cached.set(key, definite);
+        return definite;
+      };
+      // Flex/grid sizing only crosses the item/container boundary. An
+      // ordinary auto-sized descendant does not acquire a definite basis
+      // merely because some distant ancestor participates in that layout.
+      useOrthogonalFallback = !hasDefiniteSize(containingBlock, inlineSizeName);
+    }
     rtl = CssCascade.isRtl(cascMap, context, rtl);
 
     const transform = (
@@ -818,7 +1112,7 @@ export class ViewFactory
       // horizontal-in-vertical block needs to be resolved against the
       // page area height or width. (Fix for issue #1264)
       let percentRef: number | undefined;
-      if (verticalChanged) {
+      if (useOrthogonalFallback) {
         if (vertical) {
           if (/^(min-|max-)?(height|inline-size)$/.test(name)) {
             percentRef = context.pageAreaHeight ?? undefined;
@@ -844,7 +1138,7 @@ export class ViewFactory
     CssCascade.convertToPhysical(
       cascMap,
       computedStyle,
-      vertical,
+      writingMode,
       rtl,
       isLeftPage,
       transform,
@@ -865,28 +1159,18 @@ export class ViewFactory
       CssCascade.convertToPhysical(
         margins,
         cascadedMargins,
-        vertical,
+        writingMode,
         rtl,
         isLeftPage,
         (_name, value) => value,
       );
     }
 
-    if (verticalChanged) {
-      // The auto value of inline-size on vertical-in-horizontal or
-      // horizontal-in-vertical block is changed to max-content.
-      // (Fix for issue #1264)
-      const inlineSize = computedStyle[vertical ? "height" : "width"];
-      if (!inlineSize || inlineSize === Css.ident.auto) {
-        computedStyle[vertical ? "height" : "width"] = Css.ident.max_content;
-      }
-    }
-
     if (Display.isRunning(computedStyle["position"])) {
       // Running elements
       computedStyle["position"] = Css.ident.fixed;
       computedStyle["visibility"] = Css.ident.hidden;
-      return usedVertical;
+      return usedWritingMode;
     }
 
     // Compute values of display, position and float
@@ -903,13 +1187,27 @@ export class ViewFactory
       position,
       float,
       this.sourceNode === this.xmldoc.root,
+      !isRoot && writingMode !== inheritedWritingMode,
     );
     ["display", "position", "float"].forEach((name) => {
       if (displayValues[name]) {
         computedStyle[name] = displayValues[name];
       }
     });
-    return usedVertical;
+    if (
+      useOrthogonalFallback &&
+      Display.isBlockLevel(computedStyle["display"])
+    ) {
+      // The auto value of inline-size on vertical-in-horizontal or
+      // horizontal-in-vertical block is changed to max-content.
+      // (Fix for issue #1264)
+      const inlineSize = computedStyle[vertical ? "height" : "width"];
+      if (!inlineSize || inlineSize === Css.ident.auto) {
+        computedStyle[vertical ? "height" : "width"] = Css.ident.max_content;
+      }
+    }
+
+    return usedWritingMode;
   }
 
   private inheritFromSourceParent(
@@ -1057,11 +1355,9 @@ export class ViewFactory
         const value = flattenedCurrentStyle[name].evaluate(this.context, name);
         if (
           value &&
-          // A CSS-wide keyword that comes from a custom property is not
-          // canonicalized, so compare the names: `--x: INHERIT; color:
-          // var(--x)` must not block the inherited value. (Review)
-          !CssCascade.hasKeywordName(value, "inherit") &&
-          !CssCascade.hasKeywordName(value, "unset") &&
+          // A value that takes the parent value, e.g. `--x: INHERIT; color:
+          // var(--x)`, must not block the inherited value. (Review)
+          !CssCascade.isInheritingValue(name, value) &&
           value !== Css.empty &&
           !Css.isRollbackValue(value)
         ) {
@@ -1106,43 +1402,43 @@ export class ViewFactory
         new Css.Numeric(fontSize, "px"),
         0,
       ),
+      // The initial value that every source ancestor chain starts from, so
+      // that detached content inherits `normal` from a source that declares no
+      // line-height.
+      "line-height": new CssCascade.CascadeValue(Css.ident.normal, 0),
     } as CssCascade.ElementStyle;
-    if (isRoot) {
-      const rootLineHeight = CssCascade.getProp(
-        styles[0],
-        "line-height",
-      )?.value;
-      props["line-height"] = new CssCascade.CascadeValue(
-        // An explicit reset on the source root uses the CSS initial normal;
-        // an unspecified line-height keeps the viewer's preferred default.
-        rootLineHeight && Css.isDefaultingValue(rootLineHeight)
-          ? Css.ident.normal
-          : new Css.Num(this.context.pref.lineHeight),
-        0,
-      );
-    }
     const inheritanceVisitor = new CssCascade.InheritanceVisitor(
       props,
       this.context,
     );
     let inheritedLanguage = this.context.fontLanguage;
     for (let i = styles.length - 1; i >= 0; --i) {
-      const style = { ...styles[i] };
+      let style = styles[i];
       // Ancestors use their own view conditions, without the detached child's
       // region rules. Their computed font settings form the child's metrics.
+      // Without view-conditional styles, an ancestor's flattened style is its
+      // own style, so it is not flattened (this runs for every ancestor).
       const fontStyle =
         i === 0
           ? flattenedCurrentStyle
-          : CssCascade.flattenCascadedStyle(style, this.context, null, false);
+          : (style["_viewConditionalStyles"] as unknown[] | undefined)?.length
+            ? CssCascade.flattenCascadedStyle(style, this.context, null, false)
+            : null;
       // The current element's font-size still uses the source-parent basis;
       // its winning region/view traits apply after font-size is resolved.
       const fontProperties =
         i === 0
           ? fontMetricProperties
           : ["font-size", "line-height", ...fontMetricProperties];
-      for (const name of fontProperties) {
-        if (fontStyle[name]) {
-          style[name] = fontStyle[name];
+      if (fontStyle) {
+        for (const name of fontProperties) {
+          if (fontStyle[name] && fontStyle[name] !== style[name]) {
+            // Copy the style only when a value differs: it is only read below.
+            if (style === styles[i]) {
+              style = { ...styles[i] };
+            }
+            style[name] = fontStyle[name];
+          }
         }
       }
       const currentLanguage = styleLanguages[i] ?? inheritedLanguage;
@@ -1208,15 +1504,7 @@ export class ViewFactory
             // initial one. (Review)
             props[name] = prop;
           }
-        } else if (
-          // The keywords are compared by name, because a keyword that comes
-          // from a custom property is not canonicalized, e.g.
-          // `--x: INHERIT; color: var(--x)`. (Review)
-          CssCascade.hasKeywordName(prop.value, "inherit") ||
-          // `unset` is the same as `inherit` for the inherited properties that
-          // are processed here.
-          CssCascade.hasKeywordName(prop.value, "unset")
-        ) {
+        } else if (CssCascade.isInheritingValue(name, prop.value)) {
           const inherited = CssCascade.getProp(props, name);
           if (inherited) {
             // `inherit` is the inherited value. Materializing it with the
@@ -1463,7 +1751,7 @@ export class ViewFactory
   }
 
   resolveURL(url: string): string {
-    url = Base.resolveURL(url, this.xmldoc.url);
+    url = this.xmldoc.resolveURL(url);
     return this.fallbackMap[url] || url;
   }
 
@@ -1555,6 +1843,41 @@ export class ViewFactory
   }
 
   /**
+   * Set the transformed id on the view element and add an anchor element
+   * with it, and register the view element with the id on the page.
+   */
+  private addIdAnchor(
+    element: Element,
+    result: Element,
+    attributeName: string,
+    id: string,
+  ): void {
+    const transformedValue = this.documentURLTransformer.transformFragment(
+      id,
+      this.xmldoc.url,
+    );
+    result.setAttribute("data-vivliostyle-id", transformedValue);
+
+    // Create an anchor element with transformed id, necessary for internal
+    // links in output PDF (issue #877)
+    const anchorElem = result.ownerDocument.createElement("a");
+    anchorElem.setAttribute(attributeName, transformedValue);
+    anchorElem.setAttribute(LayoutHelper.SPECIAL_ATTR, "1");
+    anchorElem.style.position = "absolute";
+    result.appendChild(anchorElem);
+
+    // A fragment resolves to the first matching source element.
+    // Retain every element for navigation and triggers, but do not
+    // let later duplicates supply cross-reference snapshots.
+    const target = this.xmldoc.getElement(`#${id}`);
+    this.page.registerElementWithId(
+      result,
+      transformedValue,
+      !target || target === element,
+    );
+  }
+
+  /**
    * @return holding true if children should be processed
    */
   private async createElementView(
@@ -1625,11 +1948,33 @@ export class ViewFactory
       !!nodeContext.shadowContext &&
       nodeContext.shadowContext.type === Vtree.ShadowType.ROOTED &&
       SemanticFootnote.isSemanticFootnoteElement(element);
+    // A float in an inline element is moved to the block parent by the layout
+    // (Layout.Column#layoutFloat), so it must not depend on the inheritance
+    // from the inline ancestors either. (Issue #1479) Not in a footnote area,
+    // since the source ancestors would miss its region rules such as
+    // `:footnote-content { font-size: ... }`. Whether it floats is decided by
+    // the winning value, which may come from a view-conditional rule such as
+    // `::nth-fragment()`.
+    const floatInInline =
+      !this.isFootnote && nodeContext.parent?.inline
+        ? CssCascade.flattenCascadedStyle(
+            elementStyle,
+            this.context,
+            this.regionIds,
+            false,
+          )["float"]?.evaluate(this.context, "float")
+        : null;
+    const isFloatInInline =
+      !!floatInInline &&
+      !Css.isDefaultingValue(floatInInline) &&
+      floatInInline !== Css.ident.none &&
+      floatInInline !== Css.ident.footnote;
     if (
       nodeContext.parent &&
       (Display.isRunning(positionCV?.value) ||
         (floatReference && PageFloats.isPageFloat(floatReference)) ||
-        isSemanticFootnoteInRootedShadow)
+        isSemanticFootnoteInRootedShadow ||
+        isFloatInInline)
     ) {
       // Detached or transcluded content should inherit from the source tree,
       // not from the synthetic view parent.
@@ -1656,13 +2001,14 @@ export class ViewFactory
       this.context,
       semanticFootnoteStyleAccess,
     );
-    nodeContext.vertical = this.computeStyle(
-      nodeContext.vertical,
+    nodeContext.writingMode = this.computeStyle(
+      nodeContext.writingMode,
       nodeContext.direction === "rtl",
       elementStyle,
       computedStyle,
       cascadedMargins,
     );
+    nodeContext.vertical = nodeContext.writingMode !== "horizontal-tb";
     if (
       floatReference &&
       PageFloats.isPageFloat(floatReference) &&
@@ -1672,6 +2018,19 @@ export class ViewFactory
       computedStyle["display"] = Css.ident.flow_root;
     }
     styler.processContent(element, computedStyle, nodeContext);
+    if (
+      PseudoElement.getPseudoName(element) === "footnote-call" &&
+      !Vtree.nonTrivialContent(computedStyle["content"])
+    ) {
+      // A footnote call with `content: none` is not generated, as with
+      // ::before and ::after, though its empty view is kept as the anchor of
+      // the footnote. It must not remove the white space before it or join
+      // the text around it (e.g., by the UA default white-space-trim and
+      // wrap-before).
+      delete computedStyle["white-space-trim"];
+      delete computedStyle["wrap-before"];
+      delete computedStyle["wrap-after"];
+    }
     this.transferPolyfilledInheritedProps(nodeContext, computedStyle);
     this.inheritLangAttribute(nodeContext);
     if (computedStyle["direction"]) {
@@ -1746,14 +2105,10 @@ export class ViewFactory
       const position = computedStyle["position"] as Css.Ident;
       let floatSide: Css.Val | null = computedStyle["float"];
       let clearSide: Css.Ident | null = computedStyle["clear"] as Css.Ident;
-      const writingMode = nodeContext.vertical
-        ? Css.ident.vertical_rl
-        : Css.ident.horizontal_tb;
-      const parentWritingMode = nodeContext.parent
-        ? nodeContext.parent.vertical
-          ? Css.ident.vertical_rl
-          : Css.ident.horizontal_tb
-        : writingMode;
+      const writingMode = Css.getName(nodeContext.writingMode);
+      const parentWritingMode = Css.getName(
+        nodeContext.parent?.writingMode ?? nodeContext.writingMode,
+      );
       const isFlowRoot = Display.isFlowRoot(element);
       const columnCount = computedStyle["column-count"];
       const columnWidth = computedStyle["column-width"];
@@ -2114,14 +2469,20 @@ export class ViewFactory
           this.context,
         );
       }
-      const whitespace = computedStyle["white-space"];
-      if (whitespace) {
-        const whitespaceValue = Vtree.whitespaceFromPropertyValue(
-          whitespace.toString(),
+      const whiteSpaceCollapse = computedStyle["white-space-collapse"];
+      if (whiteSpaceCollapse) {
+        const whitespaceValue = Vtree.whitespaceFromCollapseValue(
+          whiteSpaceCollapse.toString(),
         );
         if (whitespaceValue !== null) {
           nodeContext.whitespace = whitespaceValue;
         }
+      }
+      if (this.whiteSpaceTrimUsed) {
+        nodeContext.whiteSpaceTrim = WhiteSpaceTrim.resolveWhiteSpaceTrim(
+          computedStyle["white-space-trim"],
+          nodeContext.parent?.whiteSpaceTrim,
+        );
       }
       const hyphenateCharacter = computedStyle["hyphenate-character"];
       if (hyphenateCharacter && hyphenateCharacter instanceof Css.Str) {
@@ -2258,6 +2619,19 @@ export class ViewFactory
           if (custom) {
             needToProcessChildren =
               result.getAttribute("data-adapt-process-children") == "true";
+            // A custom-rendered subtree (e.g. MathML imported for MathJax)
+            // keeps the source's style attributes instead of being styled
+            // through Base.setCSSProperty(), which registers the documents
+            // with annotation styles (see ruby-emphasis.ts).
+            if (
+              result.matches('[style*="text-emphasis"]') ||
+              result.querySelector('[style*="text-emphasis"]')
+            ) {
+              Base.markAnnotatedDocument(result.ownerDocument);
+            }
+            // The UA stylesheet selects on the style keys instead of on the
+            // style attributes (see Base.STYLE_KEYS_ATTR).
+            Base.updateStyleKeysFromStyleAttributes(result);
           }
         } else if (computedStyle["display"] === Css.ident.none) {
           // No element should be created if display:none is set.
@@ -2353,6 +2727,14 @@ export class ViewFactory
             if (attributeName == "style") {
               continue; // we do styling ourselves
             }
+            if (attributeName == Base.STYLE_KEYS_ATTR) {
+              continue; // the keys come from the styles that we set
+            }
+            if (attributeName === "data-viv-float") {
+              // Marks the CSS floats laid out by Column.layoutFloat(); one in
+              // the source must not make an element a float. (Issue #2285)
+              continue;
+            }
             if (
               attributeName === "media" &&
               tag === "source" &&
@@ -2395,25 +2777,14 @@ export class ViewFactory
               // Propagate transformed ids and collect them on the page
               // (only first time).
               if (firstTime) {
-                const transformedValue =
-                  this.documentURLTransformer.transformFragment(
-                    attributeValue,
-                    this.xmldoc.url,
-                  );
-
                 // Keep original id value so that JavaScript can manipulate it
                 result.setAttribute(attributeName, attributeValue);
-                result.setAttribute("data-vivliostyle-id", transformedValue);
-
-                // Create an anchor element with transformed id, necessary for internal links in output PDF
-                // (issue #877)
-                const anchorElem = result.ownerDocument.createElement("a");
-                anchorElem.setAttribute(attributeName, transformedValue);
-                anchorElem.setAttribute(LayoutHelper.SPECIAL_ATTR, "1");
-                anchorElem.style.position = "absolute";
-                result.appendChild(anchorElem);
-
-                this.page.registerElementWithId(result, transformedValue);
+                this.addIdAnchor(
+                  element,
+                  result,
+                  attributeName,
+                  attributeValue,
+                );
                 continue;
               }
             }
@@ -2549,6 +2920,13 @@ export class ViewFactory
             }
           }
         }
+        if (firstTime && !element.getAttribute("id")) {
+          // Id generated for an element with a CSS bookmark
+          const generatedId = Base.getGeneratedId(element);
+          if (generatedId) {
+            this.addIdAnchor(element, result, "id", generatedId);
+          }
+        }
         if (delayedSrc) {
           const image = tag === "input" ? new Image() : result;
           const imageFetcher = Net.loadElement(image, delayedSrc, delayedAlt);
@@ -2674,7 +3052,17 @@ export class ViewFactory
         }
 
         this.preprocessElementStyle(nodeContext, computedStyle);
-        this.applyComputedStyles(result, computedStyle);
+        this.applyComputedStyles(
+          result,
+          computedStyle,
+          nodeContext.whiteSpaceTrim,
+        );
+        this.applyWrapBeforeAfter(
+          result,
+          computedStyle,
+          nodeContext,
+          firstTime,
+        );
         RubyEmphasis.registerViewContext(result, nodeContext, position);
         if (computedStyle["ruby-position"]) {
           result.setAttribute(
@@ -2855,13 +3243,8 @@ export class ViewFactory
       }
       const parentViewNode = parent.viewNode as Element;
       if (parentViewNode) {
-        const style = this.viewport.window.getComputedStyle(parentViewNode);
-        const paddingBlockStart = parseFloat(style.paddingBlockStart);
-        const borderBlockStartWidth = parseFloat(style.borderBlockStartWidth);
-        if (paddingBlockStart || borderBlockStartWidth) {
-          // parent's viewNode has block-start padding or border
-          return null;
-        }
+        // Check the content before the computed style, which forces a style
+        // recalculation.
         let node = parentViewNode?.firstChild;
         while (
           node &&
@@ -2872,6 +3255,13 @@ export class ViewFactory
         }
         if (node && node !== nc.viewNode) {
           // parent's viewNode already has other content
+          return null;
+        }
+        const style = this.viewport.window.getComputedStyle(parentViewNode);
+        const paddingBlockStart = parseFloat(style.paddingBlockStart);
+        const borderBlockStartWidth = parseFloat(style.borderBlockStartWidth);
+        if (paddingBlockStart || borderBlockStartWidth) {
+          // parent's viewNode has block-start padding or border
           return null;
         }
       }
@@ -3114,7 +3504,7 @@ export class ViewFactory
       const computedStyle: { [key: string]: Css.Val } = {};
       const elementStyle = styler.getStyle(child as Element, false);
       this.computeStyle(
-        nodeContext.vertical,
+        nodeContext.writingMode,
         nodeContext.direction === "rtl",
         elementStyle,
         computedStyle,
@@ -3139,7 +3529,7 @@ export class ViewFactory
         );
       (
         nodeContext.formattingContext as RepetitiveElement.RepetitiveElementsOwnerFormattingContext
-      ).initializeRepetitiveElements(nodeContext.vertical);
+      ).initializeRepetitiveElements(nodeContext.writingMode);
       return;
     }
   }
@@ -3166,6 +3556,21 @@ export class ViewFactory
     return null;
   }
 
+  /**
+   * Whether the document declares white-space-trim values that need the
+   * per-node trimming work in ViewFactory.
+   */
+  private get whiteSpaceTrimUsed(): boolean {
+    return !!this.styler?.validatorSet?.whiteSpaceTrimUsed;
+  }
+
+  private get whiteSpaceTrimRecordsNeeded(): boolean {
+    return (
+      this.whiteSpaceTrimUsed ||
+      !!this.styler?.validatorSet?.whiteSpaceTrimDeferred
+    );
+  }
+
   private async createTextNodeView(
     nodeContext: Vtree.NodeContext,
   ): Promise<boolean> {
@@ -3176,6 +3581,16 @@ export class ViewFactory
       offsetInNode,
     );
     this.viewNode = document.createTextNode(textContent);
+    if (this.whiteSpaceTrimRecordsNeeded) {
+      WhiteSpaceTrim.registerViewText(
+        this.styler,
+        this.viewNode,
+        nodeContext.sourceNode,
+        preprocessedTextContent,
+        nodeContext.whitespace,
+        offsetInNode,
+      );
+    }
     return true;
   }
 
@@ -3192,6 +3607,24 @@ export class ViewFactory
     );
     for (const hook of hooks) {
       textContent = await hook(nodeContext, textContent);
+    }
+    if (
+      this.whiteSpaceTrimUsed &&
+      (nodeContext.sourceNode.nodeType === 3 ||
+        nodeContext.sourceNode.nodeType === 4)
+    ) {
+      const parentViewNode = nodeContext.parent?.viewNode;
+      const viewParent =
+        parentViewNode?.nodeType === 1
+          ? (parentViewNode as Element)
+          : this.viewRoot;
+      textContent = WhiteSpaceTrim.trimProcessedText(
+        this.styler,
+        nodeContext.sourceNode,
+        nodeContext,
+        textContent,
+        viewParent,
+      );
     }
     const preprocessedTextContent = Diff.diffChars(original, textContent);
     nodeContext.preprocessedTextContent = preprocessedTextContent;
@@ -3250,6 +3683,16 @@ export class ViewFactory
           Break.setBoxBreakFlag(parent, "text-start");
         }
         parent.appendChild(this.viewNode);
+        if (this.viewNode.nodeType === 1) {
+          const viewElement = this.viewNode as Element;
+          if (this.whiteSpaceTrimUsed) {
+            WhiteSpaceTrim.setViewElementFragmentIndex(
+              viewElement,
+              nodeContext.fragmentIndex,
+            );
+            WhiteSpaceTrim.trimBeforeElement(viewElement);
+          }
+        }
         if (isPseudo(this.viewNode, "first-line")) {
           this.applyFirstLineMetricsToBlock(
             this.viewNode as HTMLElement,
@@ -3568,6 +4011,14 @@ export class ViewFactory
       preprocessedTextContent,
     );
     if (!nextPosition || nextPosition.after) {
+      if (
+        nextPosition?.after &&
+        nextPosition.sourceNode.nodeType === 1 &&
+        nextPosition.viewNode?.nodeType === 1 &&
+        this.whiteSpaceTrimUsed
+      ) {
+        WhiteSpaceTrim.trimAfterElement(nextPosition.viewNode as Element);
+      }
       return nextPosition;
     }
     this.syncTextNodePageTypeBoundary(nextPosition);
@@ -3656,7 +4107,7 @@ export class ViewFactory
     ]) {
       const value = spanStyle.getPropertyValue(propName);
       if (value && value !== blockStyle.getPropertyValue(propName)) {
-        block.style.setProperty(customPropName, value);
+        Base.setCSSProperty(block, customPropName, value);
         if (propName === "font-size") {
           // The span inherits from the real ::first-line, so a relative
           // font-size (e.g. `200%`) on the span must be resolved now, or it
@@ -3670,14 +4121,161 @@ export class ViewFactory
     // children with other font sizes instead of the number.
     const lineHeight = span.style.getPropertyValue("line-height");
     if (lineHeight) {
-      block.style.setProperty("--viv-firstLineLineHeight", lineHeight);
+      Base.setCSSProperty(block, "--viv-firstLineLineHeight", lineHeight);
     }
+  }
+
+  /**
+   * Polyfill `wrap-before` and `wrap-after` on a non-atomic inline box if the
+   * browser does not support them: `avoid` and `avoid-line` put U+2060 WORD
+   * JOINER at the start or end of the box, and `line` an empty block, which
+   * forces a line break (see VivliostylePolyfillCss). They are generated by
+   * the browser's `::before` and `::after` pseudo-elements of the view
+   * element (Vivliostyle generates its own pseudo-elements as elements), set
+   * by the `data-viv-wrap-before` and `data-viv-wrap-after` attributes.
+   * `wrap-before` is not set on the fragments after the first, and the CSS
+   * excludes `wrap-after` from the fragments before the last (with
+   * `data-viv-box-break~="inline-end"`). On a ruby, only the word joiner
+   * is used, since a block in it does not break the line. `avoid-flex` and
+   * `flex` are left to the browser.
+   */
+  private applyWrapBeforeAfter(
+    element: Element,
+    computedStyle: { [key: string]: Css.Val },
+    nodeContext: Vtree.NodeContext,
+    firstTime: boolean,
+  ): void {
+    // Two or more keywords, e.g., "inline flow", are kept as specified if the
+    // browser supports them
+    const display = String(nodeContext.display);
+    const isRuby = /^(ruby|inline ruby|ruby inline)$/i.test(display);
+    const getValue = (name: string): string | null => {
+      const value = getPolyfilledWrapValue(computedStyle[name]);
+      return isRuby && value === "line" ? null : value;
+    };
+    let wrapBefore = firstTime ? getValue("wrap-before") : null;
+    if (wrapBefore === "line" && this.isAtBlockStart(nodeContext)) {
+      // A forced line break at the start of the block makes no line, and the
+      // empty block before the text would take the first line, losing its
+      // text-indent and ::first-line in Firefox and WebKit
+      wrapBefore = null;
+    }
+    const wrapAfter = getValue("wrap-after");
+    if (
+      (!wrapBefore && !wrapAfter) ||
+      supportsWrapBeforeAfter() ||
+      !nodeContext.inline ||
+      (!/^(inline|inline flow|flow inline)$/i.test(display) && !isRuby) ||
+      Display.isAbsolutelyPositioned(computedStyle["position"]) ||
+      element.namespaceURI !== Base.NS.XHTML ||
+      atomicInlineTags.has(element.localName) ||
+      // A flex or grid item is blockified
+      /(^|[ -])(flex|grid)( |$)/i.test(String(nodeContext.parent?.display))
+    ) {
+      return;
+    }
+    if (wrapBefore) {
+      element.setAttribute("data-viv-wrap-before", wrapBefore);
+    }
+    if (wrapAfter) {
+      element.setAttribute("data-viv-wrap-after", wrapAfter);
+    }
+  }
+
+  /**
+   * Check if nothing that makes a line is before the view of the node context
+   * in its block container, among the views generated so far (the view of the
+   * node context is not appended to its parent yet).
+   */
+  private isAtBlockStart(nodeContext: Vtree.NodeContext): boolean {
+    let nc = nodeContext.parent;
+    let node = nc?.viewNode?.lastChild ?? null;
+    while (nc) {
+      for (; node; node = node.previousSibling) {
+        if (this.makesLineContent(node, nc.whitespace)) {
+          return false;
+        }
+      }
+      if (
+        !/^(inline|inline flow|flow inline|contents)$/i.test(String(nc.display))
+      ) {
+        return true;
+      }
+      node = nc.viewNode?.previousSibling ?? null;
+      nc = nc.parent;
+    }
+    return true;
+  }
+
+  /**
+   * Check if the view node is in-flow content that makes a line (a line box
+   * with nothing of it is treated as zero-height): text that is not
+   * collapsible white space, an atomic inline, such as an image or an
+   * inline-block, even if empty, or an inline box with such content or with
+   * non-zero inline-start or inline-end margin, border or padding. The
+   * anchor element inserted for an element with an ID is absolutely
+   * positioned, so it makes no line.
+   */
+  private makesLineContent(node: Node, whitespace: Vtree.Whitespace): boolean {
+    if (node.nodeType !== 1) {
+      return !Vtree.canIgnore(node, whitespace);
+    }
+    const style = this.viewport.window.getComputedStyle(node as Element);
+    if (style.display === "none") {
+      return false;
+    }
+    if (style.display !== "contents") {
+      // `display: contents` generates no box, so float and position do not
+      // apply to it
+      if (
+        style.float !== "none" ||
+        style.position === "absolute" ||
+        style.position === "fixed"
+      ) {
+        return false;
+      }
+      if (
+        style.display !== "inline" ||
+        atomicInlineTags.has((node as Element).localName)
+      ) {
+        return true;
+      }
+    }
+    if (
+      style.display === "inline" &&
+      [
+        style.marginInlineStart,
+        style.marginInlineEnd,
+        style.borderInlineStartWidth,
+        style.borderInlineEndWidth,
+        style.paddingInlineStart,
+        style.paddingInlineEnd,
+      ].some((value) => parseFloat(value) !== 0)
+    ) {
+      return true;
+    }
+    const childWhitespace =
+      Vtree.whitespaceFromCollapseValue(style.whiteSpaceCollapse || "") ??
+      Vtree.whitespaceFromPropertyValue(style.whiteSpace) ??
+      whitespace;
+    return Array.from(node.childNodes).some((child) =>
+      this.makesLineContent(child, childWhitespace),
+    );
   }
 
   applyComputedStyles(
     target: Element,
     computedStyle: { [key: string]: Css.Val },
+    resolvedWhiteSpaceTrim?: string | null,
   ) {
+    if (this.whiteSpaceTrimUsed) {
+      WhiteSpaceTrim.registerViewElement(
+        target,
+        computedStyle,
+        this.nodeContext?.fragmentIndex ?? 1,
+        resolvedWhiteSpaceTrim,
+      );
+    }
     const bg = computedStyle["background-image"];
     if (bg) {
       this.addImageFetchers(bg);
@@ -3717,13 +4315,62 @@ export class ViewFactory
       this.sourceNode?.parentElement === null &&
       !!this.viewRoot?.parentElement;
 
+    // If the resolved longhands have a legacy white-space keyword, pass that
+    // shorthand to the browser instead of the longhands. Older browsers that
+    // do not support the CSS Text 4 longhands understand the shorthand, and
+    // the final computed style is the same where the longhands are supported.
+    // The longhands are skipped below when the shorthand is set. Combinations
+    // without a legacy keyword are passed as longhands.
+    const whiteSpaceCollapse = computedStyle["white-space-collapse"];
+    const textWrapMode = computedStyle["text-wrap-mode"];
+    const whiteSpaceShorthand =
+      whiteSpaceCollapse && textWrapMode
+        ? Vtree.legacyWhiteSpaceValue(
+            whiteSpaceCollapse.toString(),
+            textWrapMode.toString(),
+          )
+        : null;
+    if (whiteSpaceShorthand) {
+      if (isRoot && this.page.pageAreaElement) {
+        Base.setCSSProperty(
+          // the page area element is always nested in bleed box and container
+          this.page.pageAreaElement.parentElement!.parentElement!,
+          "white-space",
+          whiteSpaceShorthand,
+        );
+        Base.setCSSProperty(
+          this.viewport.layoutBox,
+          "white-space",
+          whiteSpaceShorthand,
+        );
+      } else {
+        Base.setCSSProperty(target, "white-space", whiteSpaceShorthand);
+      }
+    }
+
     const propList = Object.keys(computedStyle);
     propList.sort(Css.processingOrderFn);
     let fontSize: Css.Val | undefined;
     let lineHeight: Css.Val | undefined;
+    // Whether this element's own font size carries the adjustment by
+    // layoutUnitAdj, or null when it takes that of the parent along.
+    let ownFontSizeAdjusted: boolean | null = null;
 
     for (const propName of propList) {
+      if (
+        whiteSpaceShorthand &&
+        (propName === "white-space-collapse" || propName === "text-wrap-mode")
+      ) {
+        continue;
+      }
       if (propertiesNotPassedToDOM[propName]) {
+        continue;
+      }
+      if (
+        (propName === "wrap-before" || propName === "wrap-after") &&
+        !supportsWrapBeforeAfter()
+      ) {
+        // Polyfilled by applyWrapBeforeAfter()
         continue;
       }
       let value = computedStyle[propName];
@@ -3757,33 +4404,83 @@ export class ViewFactory
         }
       }
 
-      if (propName === "font-size" || propName === "line-height") {
+      const isFontSizeOrLineHeight =
+        propName === "font-size" || propName === "line-height";
+      if (isFontSizeOrLineHeight) {
         if (propName === "font-size") {
           fontSize = value;
         } else {
           lineHeight = value;
         }
+      }
 
-        // Adjust font-size and line-height to prevent rounding issues
-        // when calculating the size of text and line boxes. (Issue #1590)
-        //
-        // Chromium and Firefox round to the nearest multiple of LayoutUnit
-        // (the smallest unit of length in the browser) when positioning boxes,
-        // which may cause the box size to be slightly larger than specified,
-        // resulting in text not fitting in the specified number of characters/lines.
-        // To prevent this, we adjust the font size and line height to be
-        // 1 LayoutUnit less.
+      // Adjust font-size and line-height to prevent rounding issues
+      // when calculating the size of text and line boxes. (Issue #1590)
+      //
+      // Chromium and Firefox round to the nearest multiple of LayoutUnit
+      // (the smallest unit of length in the browser) when positioning boxes,
+      // which may cause the box size to be slightly larger than specified,
+      // resulting in text not fitting in the specified number of characters/lines.
+      // To prevent this, we adjust the font size and line height to be
+      // 1 LayoutUnit less.
+      const adjustsValue =
+        isFontSizeOrLineHeight &&
+        !!this.viewport.layoutUnitAdj &&
+        value instanceof Css.Numeric &&
+        value.unit !== "%" &&
+        value.unit !== "em" &&
+        value.unit !== "lh";
+
+      if (propName === "font-size" && this.viewport.layoutUnitAdj) {
+        ownFontSizeAdjusted = adjustsValue
+          ? true
+          : fontSizeCarriesAdjustment(value.toString());
         if (
-          this.viewport.layoutUnitAdj &&
-          value instanceof Css.Numeric &&
-          value.unit !== "%" &&
-          value.unit !== "em" &&
-          value.unit !== "lh"
+          ownFontSizeAdjusted == null &&
+          value instanceof Css.Func &&
+          this.resolvesWithoutParentAdjustment(value)
         ) {
-          value = new Css.AnyToken(
-            `calc(${value.toString()} - var(--viv-layoutUnitAdj))`,
-          );
+          ownFontSizeAdjusted = false;
+          fontSizesWithoutParentAdjustment.add(target);
+        } else {
+          fontSizesWithoutParentAdjustment.delete(target);
         }
+      }
+
+      // Font-size and line-height values that are not adjusted, e.g. calc(),
+      // stay smaller by resolving against the adjusted font. Compensating them
+      // would undo the adjustment.
+      if (
+        this.viewport.layoutUnitAdj &&
+        !Css.isCustomPropName(propName) &&
+        (adjustsValue || !isFontSizeOrLineHeight) &&
+        // Letter-spacing and word-spacing are added to the advances of the
+        // text, which shrink with the adjusted font, and stay in proportion
+        // to them, e.g. `letter-spacing: 1ch` to the advance of a space in a
+        // monospace font, which tab-size is measured in. Shrinking them takes
+        // no room away from the text.
+        propName !== "letter-spacing" &&
+        propName !== "word-spacing" &&
+        hasCurrentFontRelativeLength(value) &&
+        // The font that the units resolve against (the parent's one for
+        // font-size) may not be adjusted, e.g. that of a parent with
+        // `font-size: clamp(16px, 16px, 16px)`.
+        ((propName === "font-size" ? null : ownFontSizeAdjusted) ??
+          this.isInheritedFontSizeAdjusted())
+      ) {
+        value = this.compensateFontSizeAdjustment(
+          value,
+          propName,
+          fontSize,
+          computedStyle,
+          target,
+        );
+      }
+
+      if (adjustsValue) {
+        value = new Css.AnyToken(
+          `calc(${value.toString()} - var(--viv-layoutUnitAdj))`,
+        );
       }
 
       if (
@@ -3837,6 +4534,234 @@ export class ViewFactory
   }
 
   /**
+   * Scales the lengths in units of the current font in a value to what the
+   * browser resolves them to without the font-size adjustment: em against the
+   * font size, and the other units against the font metrics of the font size
+   * quantized by the browser. (Issue #1590)
+   */
+  private compensateFontSizeAdjustment(
+    value: Css.Val,
+    propName: string,
+    fontSize: Css.Val | undefined,
+    computedStyle: { [key: string]: Css.Val },
+    target: Element,
+  ): Css.Val {
+    // A CSS-wide value that means inheritance, e.g. `font-size: inherit`,
+    // takes the parent font size, as no declaration does.
+    const emUnitSize = this.getEmUnitSize(
+      propName,
+      fontSize instanceof Css.Ident && /^(inherit|unset)$/i.test(fontSize.name)
+        ? undefined
+        : fontSize,
+    );
+    const adjustedEmUnitSize =
+      emUnitSize != null ? emUnitSize - this.viewport.layoutUnitAdj : 0;
+    if (!(adjustedEmUnitSize > 0)) {
+      return value;
+    }
+    const emFactor = emUnitSize / adjustedEmUnitSize;
+    // Firefox rounds the font metrics to its layout unit (1/60 px) at each
+    // font size, e.g. 1ch of a font whose zero is 0.5em is 7.8833px at
+    // 15.75px instead of 7.875px, so a factor from the font sizes misses by
+    // that rounding times the number of units. Its viewport is not zoomed
+    // (no pixelRatio emulation), so the metrics measured at both sizes are
+    // what the browser resolves the units to.
+    const measuresFontMetrics = Base.browserType === "firefox";
+    const fontMetricFactor =
+      this.getFontMetricsSize(emUnitSize) /
+      this.getFontMetricsSize(adjustedEmUnitSize);
+    let fontProperties: FontProperties | undefined;
+    const compensator = new FontSizeAdjustmentCompensator((unit) => {
+      if (
+        unit === "em" ||
+        (!measuresFontMetrics && fontMetricFactor === emFactor)
+      ) {
+        return emFactor;
+      }
+      fontProperties ??= this.getCurrentFontProperties(
+        propName,
+        computedStyle,
+        target,
+      );
+      if (measuresFontMetrics) {
+        const size = this.context.measureFontUnit(
+          unit,
+          emUnitSize,
+          fontProperties,
+        );
+        const adjustedSize = this.context.measureFontUnit(
+          unit,
+          adjustedEmUnitSize,
+          fontProperties,
+        );
+        return size != null &&
+          size > 0 &&
+          adjustedSize != null &&
+          adjustedSize > 0
+          ? size / adjustedSize
+          : emFactor;
+      }
+      return this.isFontMetricQuantized(unit, fontProperties)
+        ? fontMetricFactor
+        : emFactor;
+    });
+    const compensated = value.visit(compensator);
+    // A negative length is invalid for a property that accepts only
+    // non-negative lengths, e.g. `max-height: -1ex`, and the browser rejects
+    // the declaration, while it accepts calc() of the length and clamps it to
+    // zero. Such a value is kept as it is, so that it stays invalid. It is
+    // checked under the names that Base.setCSSProperty() sets, e.g.
+    // `-webkit-text-stroke-width` for `text-stroke-width`.
+    if (compensator.scaledNegative) {
+      const text = Css.withoutPageViewportUnits(value.toString());
+      if (
+        !Base.getPrefixedPropertyNames(propName)?.some((name) =>
+          CSS.supports(name, text),
+        )
+      ) {
+        return value;
+      }
+    }
+    return compensated;
+  }
+
+  /**
+   * Whether the font size that an element inherits from its view parent
+   * carries the adjustment by layoutUnitAdj, found from the nearest font-size
+   * declaration of the parent and its ancestors (the font size of the root
+   * element is declared on the page box). (Issue #1590)
+   */
+  private isInheritedFontSizeAdjusted(): boolean {
+    for (
+      let node: Element | null = this.getParentViewNode();
+      node;
+      node = node.parentElement
+    ) {
+      const declaration = getInlineStyle(node)?.fontSize;
+      if (declaration) {
+        const adjusted = fontSizesWithoutParentAdjustment.has(node)
+          ? false
+          : fontSizeCarriesAdjustment(declaration);
+        if (adjusted != null) {
+          return adjusted;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Whether a font-size function of the parent font size resolves to the same
+   * length with and without the adjustment of the parent font size by
+   * layoutUnitAdj, e.g. `clamp(16px, 1em, 24px)` with a 16px parent, so that
+   * the font size of the element is not adjusted. (Issue #1590)
+   */
+  private resolvesWithoutParentAdjustment(fontSize: Css.Func): boolean {
+    const parentFontSize = this.getParentComputedMetrics(
+      this.getParentViewStyle(),
+    ).fontSize;
+    if (parentFontSize == null) {
+      return false;
+    }
+    const size = CssCascade.resolveFontSizeValueToPx(
+      this.context,
+      fontSize,
+      parentFontSize,
+    );
+    return (
+      size != null &&
+      size ===
+        CssCascade.resolveFontSizeValueToPx(
+          this.context,
+          fontSize,
+          parentFontSize - this.viewport.layoutUnitAdj,
+        )
+    );
+  }
+
+  /**
+   * Returns the properties of the font that the units of the current font in
+   * a value of a property resolve against: the parent's font for font-size,
+   * and for the others the parent's font with the element's own font
+   * properties.
+   */
+  private getCurrentFontProperties(
+    propName: string,
+    computedStyle: { [key: string]: Css.Val },
+    target: Element,
+  ): FontProperties {
+    const properties = this.getFontProperties(this.getParentViewStyle());
+    if (propName !== "font-size") {
+      for (const name of fontMetricProperties) {
+        const value = computedStyle[name];
+        if (!value) {
+          continue;
+        }
+        if (Css.canonicalWideKeyword(value) === Css.ident.initial) {
+          // The probe has the initial value of a property it is not given,
+          // while the other CSS-wide values keep the parent's value: these
+          // properties are inherited.
+          delete properties[name];
+        } else if (!Css.isDefaultingValue(value)) {
+          properties[name] = value.toString();
+        }
+      }
+      const lang = Base.getLangAttribute(target);
+      if (lang != null) {
+        properties.lang = lang;
+      }
+    }
+    return properties;
+  }
+
+  /**
+   * Whether the browser resolves a unit of the font metrics (ex, cap, ch, ic)
+   * of a font against the quantized font size (see getFontMetricsSize()). It
+   * does when it takes the metric from the font, e.g. ic from the advance of
+   * 水, but not when the font lacks it and the unit falls back to em, e.g. ic
+   * for a Latin font, which then resolves against the font size itself. The
+   * quantized size is the same for 100px and 100.002px at device pixel ratios
+   * up to 4, while the font size itself differs. (Issue #1590)
+   */
+  private isFontMetricQuantized(
+    unit: string,
+    fontProperties: FontProperties,
+  ): boolean {
+    const size = this.context.measureFontUnit(unit, 100, fontProperties);
+    const largerSize = this.context.measureFontUnit(
+      unit,
+      100.002,
+      fontProperties,
+    );
+    return (
+      size == null || largerSize == null || Math.abs(largerSize - size) < 5e-4
+    );
+  }
+
+  /**
+   * Returns the size of the font whose metrics (ex, cap, ch, ic) the browser
+   * uses for a font size. Chromium floors the zoomed font size to a multiple
+   * of 1/100 px (FontDescription::EffectiveFontSize()), and on Linux, ChromeOS
+   * and Android, Skia's Fontations backend further truncates it to a multiple
+   * of 1/64 px, like FreeType. So the metrics of a font size adjusted by
+   * layoutUnitAdj can shrink by more than the adjustment. (Issue #1590)
+   * @param fontSize font size in px
+   */
+  private getFontMetricsSize(fontSize: number): number {
+    if (Base.browserType !== "chromium") {
+      return fontSize;
+    }
+    const zoom = this.viewport.layoutUnitPerPixel / 64;
+    // The small epsilons keep a size that is a multiple of the unit from
+    // being floored to the next lower one by floating-point error.
+    let size = Math.floor(fontSize * zoom * 100 + 1e-6) / 100;
+    if (/\b(Linux|CrOS|Android)\b/.test(navigator.userAgent)) {
+      size = Math.floor(size * 64 + 1e-6) / 64;
+    }
+    return size / zoom;
+  }
+
+  /**
    * Parse a CSS value with "px" unit plus layoutUnitAdj.
    * This is to get accurate font-size and line-height values from computed style
    * that have been set with minus layoutUnitAdj.
@@ -3880,10 +4805,18 @@ export class ViewFactory
   } {
     const pageContextElement = this.page.pageAreaElement?.parentElement
       ?.parentElement as HTMLElement | null;
-    const pageContextStyle = pageContextElement
-      ? this.viewport.window.getComputedStyle(pageContextElement)
-      : null;
     const inlineStyle = getInlineStyle(pageContextElement);
+    // The page context inherits from the root element, whose inherited
+    // properties are set on the page box when the root element is laid out on
+    // the page (Issue #568). A footnote area laid out before that, e.g. of a
+    // footnote moved to the page, takes the font size and line height of the
+    // root element from the context: the page box then inherits from the
+    // layout box, whose style is removed when any spine item is complete
+    // (Issue #2349).
+    const pageContextStyle =
+      pageContextElement && inlineStyle?.fontSize
+        ? this.viewport.window.getComputedStyle(pageContextElement)
+        : null;
     const fontSize =
       // A font size of 0 is valid and must not fall through to the defaults.
       (pageContextStyle
@@ -3908,7 +4841,7 @@ export class ViewFactory
         pageContextElement,
       ) ??
       this.context.rootLineHeight ??
-      fontSize * this.context.pref.lineHeight;
+      fontSize * Exprs.fallbackLineHeightRatio;
     return { fontSize, lineHeight };
   }
 
@@ -3936,7 +4869,7 @@ export class ViewFactory
       ) ??
       this.measureNormalLineHeight(style, fontSize, element) ??
       fallback.lineHeight ??
-      (fontSize != null ? fontSize * this.context.pref.lineHeight : null);
+      (fontSize != null ? fontSize * Exprs.fallbackLineHeightRatio : null);
     return { fontSize, lineHeight };
   }
 
@@ -4160,7 +5093,9 @@ export class ViewFactory
           parentFontSize,
           this.context,
           undefined,
-          this.getFontProperties(parentStyle),
+          usesFontMetrics(fontSize)
+            ? this.getFontProperties(parentStyle)
+            : undefined,
         );
         if (fontSizePx.unit !== "px" || !Number.isFinite(fontSizePx.num)) {
           return null; // cannot determine
@@ -4203,7 +5138,9 @@ export class ViewFactory
         parentFontSize,
         this.context,
         undefined,
-        this.getFontProperties(parentStyle),
+        usesFontMetrics(fontSize)
+          ? this.getFontProperties(parentStyle)
+          : undefined,
       );
       if (fontSizePx.unit === "px" && Number.isFinite(fontSizePx.num)) {
         return fontSizePx.num;
@@ -4235,12 +5172,13 @@ export class ViewFactory
       return;
     }
     const computedStyle: { [key: string]: Css.Val } = {};
-    nodeContext.vertical = this.computeStyle(
-      nodeContext.vertical,
+    nodeContext.writingMode = this.computeStyle(
+      nodeContext.writingMode,
       nodeContext.direction === "rtl",
       elementStyle,
       computedStyle,
     );
+    nodeContext.vertical = nodeContext.writingMode !== "horizontal-tb";
     const content = computedStyle["content"];
     if (Vtree.nonTrivialContent(content)) {
       content.visit(
@@ -4253,7 +5191,16 @@ export class ViewFactory
       );
       delete computedStyle["content"];
     }
-    this.applyComputedStyles(target, computedStyle);
+    this.applyComputedStyles(
+      target,
+      computedStyle,
+      this.whiteSpaceTrimUsed
+        ? WhiteSpaceTrim.resolveWhiteSpaceTrim(
+            computedStyle["white-space-trim"],
+            nodeContext.whiteSpaceTrim,
+          )
+        : undefined,
+    );
   }
 
   /** @override */
@@ -4284,6 +5231,13 @@ export class ViewFactory
     ) {
       arr.push(container);
       container = parent;
+    }
+    for (const pn of arr) {
+      if (pn.viewNode?.nodeType === 1 && !(pn === nodeContext && after)) {
+        // The box is split and continues in the view rebuilt below, which
+        // gets the `wrap-after` (see applyWrapBeforeAfter())
+        (pn.viewNode as Element).removeAttribute("data-viv-wrap-after");
+      }
     }
     let shadowSibling = container.shadowSibling;
     let i = arr.length - 1;
@@ -4324,10 +5278,10 @@ export class ViewFactory
 
   /** @override */
   async applyFootnoteStyle(
-    vertical: boolean,
+    inheritedWritingMode: string,
     rtl: boolean,
     target: Element,
-  ): Promise<boolean> {
+  ): Promise<string> {
     const computedStyle: { [key: string]: Css.Val } = {};
     const fetchers: TaskUtil.Fetcher<string>[] = [];
 
@@ -4344,7 +5298,16 @@ export class ViewFactory
     }
 
     const pseudoMap = CssCascade.getStyleMap(footnoteStyle, "_pseudos");
-    vertical = this.computeStyle(vertical, rtl, footnoteStyle, computedStyle);
+    const writingMode = this.computeStyle(
+      inheritedWritingMode,
+      rtl,
+      footnoteStyle,
+      computedStyle,
+    );
+    // The used mode can be propagated from body while the page context's
+    // computed mode stays horizontal. Match the browser's fragmentainer to
+    // the resolved geometry rather than inheriting its unrelated DOM mode.
+    computedStyle["writing-mode"] = Css.getName(writingMode);
     const inheritedMetrics = this.getFootnoteAreaInheritedMetrics();
     if (!computedStyle["font-size"] && inheritedMetrics.fontSize != null) {
       computedStyle["font-size"] = new Css.Numeric(
@@ -4360,7 +5323,13 @@ export class ViewFactory
     this.computedStyleParentFontSizeOverride = inheritedMetrics.fontSize;
     this.computedStyleParentLineHeightOverride = inheritedMetrics.lineHeight;
     try {
-      this.applyComputedStyles(target, computedStyle);
+      const footnoteWhiteSpaceTrim = this.whiteSpaceTrimUsed
+        ? WhiteSpaceTrim.resolveWhiteSpaceTrim(
+            computedStyle["white-space-trim"],
+            null,
+          )
+        : undefined;
+      this.applyComputedStyles(target, computedStyle, footnoteWhiteSpaceTrim);
       const targetMetrics = this.getComputedFontMetrics(
         target,
         inheritedMetrics,
@@ -4377,7 +5346,7 @@ export class ViewFactory
         const span = this.createElement(Base.NS.XHTML, "span");
         PseudoElement.setPseudoName(span, "before");
         target.appendChild(span);
-        this.computeStyle(vertical, rtl, pseudoStyle, childComputedStyle);
+        this.computeStyle(writingMode, rtl, pseudoStyle, childComputedStyle);
         if (!hasSpecifiedDisplay) {
           childComputedStyle["display"] = Css.ident.block;
         }
@@ -4438,7 +5407,19 @@ export class ViewFactory
           }
         }
         delete childComputedStyle["content"];
-        this.applyComputedStyles(span, childComputedStyle);
+        this.applyComputedStyles(
+          span,
+          childComputedStyle,
+          this.whiteSpaceTrimUsed
+            ? WhiteSpaceTrim.resolveWhiteSpaceTrim(
+                childComputedStyle["white-space-trim"],
+                footnoteWhiteSpaceTrim,
+              )
+            : undefined,
+        );
+        if (this.whiteSpaceTrimUsed) {
+          WhiteSpaceTrim.trimGeneratedContent(span);
+        }
       }
     } finally {
       this.computedStyleParentFontSizeOverride = prevFontSizeOverride;
@@ -4447,11 +5428,93 @@ export class ViewFactory
     if (fetchers.length) {
       await TaskUtil.waitForFetchers(fetchers);
     }
-    return vertical;
+    return writingMode;
+  }
+
+  /**
+   * Adjusts the specified block size of a box fragmented at its block-end
+   * edge. A box whose specified block size takes it beyond the fragmentainer
+   * should not keep that block size, so it is unset. (Issue #980)
+   * Note: This is a temporary fix; the total block size of the fragments
+   * should be the same as the original box.
+   * A box that ends within the fragmentainer keeps its block size: unsetting
+   * it would move the content laid out before the break, e.g. children with
+   * percentage block sizes, such as those of `html, body { height: 100% }`.
+   * (Issue #583)
+   */
+  private adjustFragmentedBlockSize(
+    elem: HTMLElement,
+    nodeContext: Vtree.NodeContext,
+    column: Layout.Column,
+  ): void {
+    const blockSizeP = nodeContext.vertical ? "width" : "height";
+    const blockSize = Base.getCSSProperty(elem, blockSizeP);
+    if (!blockSize || blockSize === "auto") {
+      return;
+    }
+    // Boxes of and in tables are still adjusted by the table layout after
+    // this, e.g. rowspans of fragmented cells and the size of their contents,
+    // and the cell paddings and borders follow them, so they may not fit as
+    // measured here. Table cell contents are laid out in pseudo columns.
+    let inTable = !!column.pseudoParent;
+    for (
+      let nc: Vtree.NodeContext | null = nodeContext;
+      nc && !inTable;
+      nc = nc.parent
+    ) {
+      inTable = /^(inline-)?table/.test(nc.display ?? "");
+    }
+    if (!inTable && nodeContext.vertical === column.vertical) {
+      // The browser's column breaking may still put a box going beyond the
+      // fragmentainer into the next browser column, which the adjusted
+      // rectangle counts as overflow in the block direction.
+      const rect = LayoutHelper.getElementClientRectAdjusted(
+        column.clientLayout,
+        elem,
+        column.writingMode,
+      );
+      const blockEndEdge = !column.vertical
+        ? rect.bottom
+        : column.getBoxDir() < 0
+          ? rect.left
+          : rect.right;
+      // Repeated headers and footers are inserted after this, as the overflow
+      // checks in layout take into account.
+      const repetitiveElementsOffset = column
+        .collectElementsOffset()
+        .reduce((sum, offset) => sum + offset.calculateOffset(nodeContext), 0);
+      if (
+        !column.isOverflown(
+          blockEndEdge + column.getBoxDir() * repetitiveElementsOffset,
+        )
+      ) {
+        // Keep the used size of a resolved percentage, which may resolve
+        // differently later, e.g. against the column size reduced for
+        // footnotes until the end of the column layout. Other block sizes
+        // are kept as specified, not to make an indefinite one definite.
+        if (
+          blockSize.includes("%") &&
+          isPercentageBlockSizeDefinite(elem, blockSizeP, column.element)
+        ) {
+          Base.setCSSProperty(
+            elem,
+            blockSizeP,
+            this.viewport.window
+              .getComputedStyle(elem)
+              .getPropertyValue(blockSizeP),
+          );
+        }
+        return;
+      }
+    }
+    Base.setCSSProperty(elem, blockSizeP, "");
   }
 
   /** @override */
-  processFragmentedBlockEdge(nodeContext: Vtree.NodeContext) {
+  processFragmentedBlockEdge(
+    nodeContext: Vtree.NodeContext,
+    column: Layout.Column,
+  ) {
     const nodeContext1 =
       !nodeContext.inline && nodeContext.after
         ? nodeContext.parent
@@ -4498,13 +5561,13 @@ export class ViewFactory
           }
         }
       } else {
-        const blockSizeP = nodeContext.vertical ? "width" : "height";
-        if (Base.getCSSProperty(elem, blockSizeP)) {
-          // When a box with a specified block size is fragmented,
-          // the fragmented box should not have the block size.
-          Base.setCSSProperty(elem, blockSizeP, "");
-        }
         Break.setBoxBreakFlag(elem, "block-end");
+        if (Break.isCloneBoxDecorationBreak(elem)) {
+          // Set before measuring the box in adjustFragmentedBlockSize(), as
+          // the cloned block-end padding and border stay.
+          Break.setBoxBreakFlag(elem, "clone");
+        }
+        this.adjustFragmentedBlockSize(elem, nc, column);
         if (!blockNestCount++) {
           if (nc !== nodeContext1) {
             const { textAlign } = this.viewport.window.getComputedStyle(elem);
@@ -4538,9 +5601,6 @@ export class ViewFactory
             }
           }
         }
-        if (Break.isCloneBoxDecorationBreak(elem)) {
-          Break.setBoxBreakFlag(elem, "clone");
-        }
         Break.setMarginDiscardFlag(elem, "block-end");
       }
     }
@@ -4565,7 +5625,12 @@ export class ViewFactory
       if (elem1.localName === "ruby" || Base.mediaTags[elem1.localName]) {
         return false;
       }
-      if (elem1.localName === "br") {
+      if (
+        elem1.localName === "br" ||
+        // `wrap-after: line` (see applyWrapBeforeAfter())
+        (elem1.getAttribute("data-viv-wrap-after") === "line" &&
+          !Break.getBoxBreakFlags(elem1).includes("inline-end"))
+      ) {
         return true;
       }
       if (
@@ -4573,24 +5638,25 @@ export class ViewFactory
         elem1.hasChildNodes()
       ) {
         const lastChild = elem1.lastElementChild;
-        if (
+        const isLastChildAtEnd =
           lastChild &&
           (!lastChild.nextSibling ||
             (lastChild.nextSibling === elem1.lastChild &&
-              Vtree.canIgnore(lastChild.nextSibling)))
-        ) {
-          const found = checkForcedLineBreakElem(lastChild);
-          if (found || found === null) {
-            return found;
-          }
-        }
+              Vtree.canIgnore(lastChild.nextSibling)));
         for (
-          let child = lastChild?.previousElementSibling;
+          let child = lastChild;
           child;
           child = child.previousElementSibling
         ) {
           const found = checkForcedLineBreakElem(child);
-          if (found || found === null) {
+          if (found && child === lastChild && isLastChildAtEnd) {
+            return true;
+          }
+          if (
+            found ||
+            found === null ||
+            child.getAttribute("data-viv-wrap-before") === "line"
+          ) {
             // forced line break is found at middle of nested inline
             return null;
           }
@@ -4622,6 +5688,9 @@ export class ViewFactory
     };
 
     let forcedBreakElem: Element | null = null;
+    // Whether the forced line break is before forcedBreakElem
+    // (`wrap-before: line`), not after it
+    let breaksBefore = false;
     for (
       let child = elem.lastElementChild;
       child;
@@ -4636,6 +5705,11 @@ export class ViewFactory
         // forced line break is found at middle of nested inline
         return null;
       }
+      if (child.getAttribute("data-viv-wrap-before") === "line") {
+        forcedBreakElem = child;
+        breaksBefore = true;
+        break;
+      }
     }
 
     if (!forcedBreakElem) {
@@ -4644,6 +5718,7 @@ export class ViewFactory
     }
 
     if (
+      !breaksBefore &&
       forcedBreakElem === elem.lastElementChild &&
       (!forcedBreakElem.nextSibling ||
         (forcedBreakElem.nextSibling === elem.lastChild &&
@@ -4657,7 +5732,9 @@ export class ViewFactory
     anonymousBlock.className = "viv-anonymous-block";
 
     for (
-      let node: Node | null = forcedBreakElem.nextSibling,
+      let node: Node | null = breaksBefore
+          ? forcedBreakElem
+          : forcedBreakElem.nextSibling,
         nextNode: Node | null = null;
       node;
       node = nextNode
@@ -4750,6 +5827,9 @@ export class ViewFactory
 }
 
 export const propertiesNotPassedToDOM = {
+  "bookmark-label": true,
+  "bookmark-level": true,
+  "bookmark-state": true,
   "float-min-wrap-block": true,
   "float-reference": true,
   "flow-into": true,
@@ -4760,6 +5840,7 @@ export const propertiesNotPassedToDOM = {
   "footnote-policy": true,
   "margin-break": true,
   page: true,
+  "white-space-trim": true,
 };
 
 /**

@@ -21,6 +21,7 @@ import * as adapt_csscasc from "../../../src/vivliostyle/css-cascade";
 import * as adapt_cssparse from "../../../src/vivliostyle/css-parser";
 import * as adapt_exprs from "../../../src/vivliostyle/exprs";
 import * as vivliostyle_css_page from "../../../src/vivliostyle/css-page";
+import { RootPageBox } from "../../../src/vivliostyle/page-master";
 
 describe("css-page", function () {
   var module = vivliostyle_css_page;
@@ -234,6 +235,57 @@ describe("css-page", function () {
       expected.bleedOffset = module.defaultBleedOffset;
       expected.bleed = adapt_css.numericZero;
       expect(resolved).toEqual(expected);
+    });
+  });
+
+  it("lets margin boxes inherit resolved page quotes and keeps local declarations", function () {
+    const scope = new adapt_exprs.LexicalScope(null);
+    const pageQuotes = new adapt_csscasc.CascadeValue(
+      new adapt_css.Func("var", [adapt_css.getName("--quotes")]),
+      0,
+    );
+    const localQuotes = new adapt_csscasc.CascadeValue(adapt_css.ident.none, 0);
+    const pageMaster = new module.PageRuleMaster(
+      scope,
+      new RootPageBox(scope),
+      {
+        quotes: pageQuotes,
+        [module.marginBoxesKey]: {
+          "top-left": {},
+          "top-right": { quotes: localQuotes },
+        },
+      },
+    );
+    const marginBoxes = pageMaster.children.filter(
+      (box) => box instanceof module.PageMarginBoxPartition,
+    );
+    expect(pageMaster.specified.quotes).toBe(pageQuotes);
+    expect(marginBoxes[0].specified.quotes).toBeUndefined();
+    expect(marginBoxes[1].specified.quotes).toBe(localQuotes);
+  });
+
+  describe("resolvePageOrientation", function () {
+    function style(value) {
+      return value
+        ? {
+            "page-orientation": new adapt_csscasc.CascadeValue(
+              adapt_css.getName(value),
+              0,
+            ),
+          }
+        : {};
+    }
+
+    it("resolves the page-orientation descriptor (Issue #1993)", function () {
+      expect(module.resolvePageOrientation(style(null))).toBe("upright");
+      expect(module.resolvePageOrientation(style("upright"))).toBe("upright");
+      expect(module.resolvePageOrientation(style("rotate-left"))).toBe(
+        "rotate-left",
+      );
+      expect(module.resolvePageOrientation(style("rotate-right"))).toBe(
+        "rotate-right",
+      );
+      expect(module.resolvePageOrientation(style("inherit"))).toBe("upright");
     });
   });
 

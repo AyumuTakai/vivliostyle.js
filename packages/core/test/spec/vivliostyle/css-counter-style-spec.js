@@ -29,7 +29,7 @@ describe("css-counter-style", function () {
     var validatorSet = adapt_cssvalid.baseValidatorSet();
     var handler = new adapt_ops.StyleParserHandler(validatorSet);
     adapt_cssparse
-      .parseStylesheetFromText(css, handler, "", null, null)
+      .parseStylesheetFromText(css, handler, "", null)
       .then(function (result) {
         fn(result, handler.counterStyles);
         done();

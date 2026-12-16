@@ -1333,6 +1333,142 @@ describe("page-floats", function () {
       });
     });
 
+    describe("#createIsolatedRoot", function () {
+      function createPageContext(root) {
+        return PageFloatLayoutContext.createWithContainer(
+          mockContainer(),
+          root,
+          FloatReference.PAGE,
+          null,
+          null,
+          null,
+          null,
+        );
+      }
+
+      function createFloat() {
+        return new PageFloat(
+          dummyNodePosition(),
+          FloatReference.PAGE,
+          "block-start",
+          null,
+          "body",
+        );
+      }
+
+      it("keeps the order and ID of page floats laid out again (Issue #2323)", function () {
+        var previousPageContext = createPageContext(rootContext);
+        var deferred = createFloat();
+        var laidOutAgain = createFloat();
+        previousPageContext.addPageFloat(deferred);
+        previousPageContext.addPageFloat(laidOutAgain);
+        previousPageContext.deferPageFloat(
+          new PageFloatContinuation(deferred, {}),
+        );
+
+        var isolatedRootContext = rootContext.createIsolatedRoot();
+        isolatedRootContext.addPageFloatLayoutContextAsPreviousSibling(
+          previousPageContext,
+        );
+        var isolatedPageContext = createPageContext(isolatedRootContext);
+
+        // A page float laid out again on the page is the same float, which
+        // comes after the page float deferred from the previous page.
+        expect(
+          isolatedPageContext.findPageFloatByNodePosition(
+            laidOutAgain.nodePosition,
+          ),
+        ).toBe(laidOutAgain);
+        var newFloat = createFloat();
+        isolatedPageContext.addPageFloat(newFloat);
+        expect(newFloat.getOrder()).toBeGreaterThan(deferred.getOrder());
+        expect(newFloat.getId()).not.toBe(deferred.getId());
+        expect(newFloat.getId()).not.toBe(laidOutAgain.getId());
+      });
+    });
+
+    describe("#replaceChild", function () {
+      it("lets the next page continue from the page laid out again (Issue #2326)", function () {
+        function createPageContext(root) {
+          return PageFloatLayoutContext.createWithContainer(
+            mockContainer(),
+            root,
+            FloatReference.PAGE,
+            null,
+            null,
+            null,
+            null,
+          );
+        }
+        var previousLayout = createPageContext(rootContext);
+        var isolatedRootContext = rootContext.createIsolatedRoot();
+        var newLayout = createPageContext(isolatedRootContext);
+        var float = new PageFloat(
+          dummyNodePosition(),
+          FloatReference.PAGE,
+          "block-start",
+          null,
+          "body",
+        );
+        newLayout.addPageFloat(float);
+        var continuation = new PageFloatContinuation(float, {});
+        newLayout.deferPageFloat(continuation);
+
+        expect(rootContext.replaceChild(previousLayout, newLayout)).toBe(true);
+        expect(rootContext.replaceChild(previousLayout, newLayout)).toBe(false);
+        var nextPage = createPageContext(rootContext);
+        expect(nextPage.getDeferredPageFloatContinuations()).toEqual([
+          continuation,
+        ]);
+      });
+    });
+
+    describe("#removeLastChild", function () {
+      function createPageContext(root) {
+        return PageFloatLayoutContext.createWithContainer(
+          mockContainer(),
+          root,
+          FloatReference.PAGE,
+          null,
+          null,
+          null,
+          null,
+        );
+      }
+
+      it("lets a page laid out again continue the floats deferred from the previous page (Issue #2312)", function () {
+        var firstPageContext = createPageContext(rootContext);
+        var float = new PageFloat(
+          dummyNodePosition(),
+          FloatReference.PAGE,
+          "block-start",
+          null,
+          "body",
+        );
+        firstPageContext.addPageFloat(float);
+        var continuation = new PageFloatContinuation(float, {});
+        firstPageContext.deferPageFloat(continuation);
+        var secondPageContext = createPageContext(rootContext);
+        expect(secondPageContext.getDeferredPageFloatContinuations()).toEqual([
+          continuation,
+        ]);
+
+        // The second page is laid out again.
+        expect(rootContext.removeLastChild(secondPageContext)).toBe(true);
+        var relaidOutContext = createPageContext(rootContext);
+        expect(relaidOutContext.getDeferredPageFloatContinuations()).toEqual([
+          continuation,
+        ]);
+      });
+
+      it("keeps a context that is not the last child", function () {
+        var firstPageContext = createPageContext(rootContext);
+        createPageContext(rootContext);
+        expect(rootContext.removeLastChild(firstPageContext)).toBe(false);
+        expect(rootContext.children.length).toBe(2);
+      });
+    });
+
     describe("#deferPageFloat", function () {
       var pageContext, regionContext, columnContext, float;
       beforeEach(function () {
@@ -1901,7 +2037,7 @@ describe("page-floats", function () {
           );
         });
 
-        it("removes an area when all its anchors moved off the page", function () {
+        it("forbids calls when all anchors in a shared area moved off the page", function () {
           pageContext.container.element.contains.and.returnValue(false);
 
           pageContext.finish();
@@ -1909,8 +2045,14 @@ describe("page-floats", function () {
           expect(pageContext.findPageFloatFragment(firstFloat)).toBe(null);
           expect(pageContext.findPageFloatFragment(secondFloat)).toBe(null);
           expect(pageContext.footnoteMaxBlockSize).toBe(null);
-          expect(pageContext.isForbidden(firstFloat)).toBe(false);
-          expect(pageContext.isForbidden(secondFloat)).toBe(false);
+          expect(pageContext.isForbidden(firstFloat)).toBe(true);
+          expect(pageContext.isForbidden(secondFloat)).toBe(true);
+          expect(pageContext.hasInvalidatedForLineFootnote(firstFloat)).toBe(
+            false,
+          );
+          expect(pageContext.hasInvalidatedForLineFootnote(secondFloat)).toBe(
+            false,
+          );
           expect(pageContext.invalidate).toHaveBeenCalledTimes(1);
         });
 
@@ -1921,8 +2063,34 @@ describe("page-floats", function () {
 
           expect(pageContext.findPageFloatFragment(secondFloat)).toBe(null);
           expect(pageContext.footnoteMaxBlockSize).toBe(null);
-          expect(pageContext.isForbidden(secondFloat)).toBe(false);
+          expect(pageContext.isForbidden(secondFloat)).toBe(true);
           expect(pageContext.invalidate).toHaveBeenCalledTimes(1);
+        });
+
+        it("retries a stale split footnote once when the body can break after its call", function () {
+          fragment.continuations.splice(0, 1);
+          fragment.continues = true;
+
+          pageContext.finish();
+
+          expect(pageContext.findPageFloatFragment(secondFloat)).toBe(null);
+          expect(pageContext.isForbidden(secondFloat)).toBe(false);
+          expect(pageContext.canSkipLineFootnoteReflow(secondFloat, true)).toBe(
+            true,
+          );
+          expect(
+            pageContext.canSkipLineFootnoteReflow(secondFloat, false),
+          ).toBe(false);
+
+          pageContext.addPageFloatFragment(fragment, true);
+          pageContext.finish();
+
+          expect(pageContext.findPageFloatFragment(secondFloat)).toBe(null);
+          expect(pageContext.isForbidden(secondFloat)).toBe(true);
+          expect(pageContext.hasInvalidatedForLineFootnote(secondFloat)).toBe(
+            false,
+          );
+          expect(pageContext.invalidate).toHaveBeenCalledTimes(2);
         });
 
         it("keeps a continuation from the previous page without a current anchor", function () {
@@ -1940,6 +2108,7 @@ describe("page-floats", function () {
 
         it("constrains a stale table call before discarding its only footnote area", function () {
           fragment.continuations.splice(0, 1);
+          fragment.continues = true;
           markTableContext(secondFloat, true);
           var remove = pageContext.removePageFloatFragment;
           spyOn(pageContext, "removePageFloatFragment").and.callFake(
@@ -1955,33 +2124,24 @@ describe("page-floats", function () {
           expect(pageContext.footnoteMaxBlockSize).toBe(null);
           expect(pageContext.isForbidden(secondFloat)).toBe(true);
           expect(pageContext.hasInvalidatedForLineFootnote(secondFloat)).toBe(
-            true,
+            false,
           );
           expect(pageContext.invalidate).toHaveBeenCalledTimes(1);
         });
 
-        it("constrains all stale table calls while retaining their placement guards", function () {
-          pageContext.container.element.contains.and.returnValue(false);
-          markTableContext(firstFloat);
-          markTableContext(secondFloat, true);
+        it("keeps the placement guards when temporarily removing an area", function () {
+          pageContext.removePageFloatFragment(fragment, true);
 
-          pageContext.finish();
-
-          expect(pageContext.findPageFloatFragment(firstFloat)).toBe(null);
-          expect(pageContext.findPageFloatFragment(secondFloat)).toBe(null);
-          expect(pageContext.isForbidden(firstFloat)).toBe(true);
-          expect(pageContext.isForbidden(secondFloat)).toBe(true);
           expect(pageContext.hasInvalidatedForLineFootnote(firstFloat)).toBe(
             true,
           );
           expect(pageContext.hasInvalidatedForLineFootnote(secondFloat)).toBe(
             true,
           );
-          expect(pageContext.footnoteMaxBlockSize).toBe(null);
-          expect(pageContext.invalidate).toHaveBeenCalledTimes(1);
+          expect(pageContext.invalidate).not.toHaveBeenCalled();
         });
 
-        it("keeps stale paragraph calls unconstrained when a shared area also contains a table call", function () {
+        it("constrains stale calls from both tables and paragraphs in a shared area", function () {
           pageContext.container.element.contains.and.returnValue(false);
           markTableContext(firstFloat);
           secondFloat.nodePosition.steps = [
@@ -1998,7 +2158,7 @@ describe("page-floats", function () {
           pageContext.finish();
 
           expect(pageContext.isForbidden(firstFloat)).toBe(true);
-          expect(pageContext.isForbidden(secondFloat)).toBe(false);
+          expect(pageContext.isForbidden(secondFloat)).toBe(true);
           expect(pageContext.findPageFloatFragment(secondFloat)).toBe(null);
         });
 
@@ -2436,6 +2596,8 @@ describe("page-floats", function () {
       function container(vertical) {
         return {
           vertical: vertical,
+          writingMode: vertical ? "vertical-rl" : "horizontal-tb",
+          getBoxDir: () => (vertical ? -1 : 1),
           element: {},
           clear: jasmine.createSpy("clear"),
         };
