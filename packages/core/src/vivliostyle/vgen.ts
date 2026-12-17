@@ -21,6 +21,7 @@
 import * as Asserts from "./asserts";
 import * as Base from "./base";
 import * as Break from "./break";
+import * as Counters from "./counters";
 import * as Css from "./css";
 import * as CssCascade from "./css-cascade";
 import * as CssPage from "./css-page";
@@ -46,6 +47,9 @@ import * as RepetitiveElement from "./repetitive-element";
 import * as Scripts from "./scripts";
 import * as SemanticFootnote from "./semantic-footnote";
 import * as TaskUtil from "./task-util";
+import * as TextPolyfill from "./text-polyfill";
+import * as TextCombineUpright from "./text-combine-upright";
+import * as TextTransform from "./text-transform";
 import * as Urls from "./urls";
 import * as Vtree from "./vtree";
 import * as WhiteSpaceTrim from "./white-space-trim";
@@ -199,6 +203,233 @@ function getWebKitMarkerListStyleImage(markerContent: Css.Val): Css.URL | null {
   return null;
 }
 
+// The element in whose first line ::marker of each list item generated as an
+// element is put, if it is not the list item, and the list item of the marker
+// put in each such element (see ViewFactory.placeMarkerElement())
+const markerElementTargets = new WeakMap<Element, Element>();
+const movedMarkerHosts = new WeakMap<Element, Element>();
+
+/**
+ * The first child node of the element that is an element or text that is
+ * not white space.
+ */
+function firstContentChild(
+  element: Element,
+  styler: CssStyler.AbstractStyler,
+): Node | null {
+  for (let child = element.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === Node.ELEMENT_NODE) {
+      const display = CssCascade.getProp(
+        styler.getStyle(child as Element, false),
+        "display",
+      )?.value;
+      if (display !== Css.ident.none) {
+        return child;
+      }
+    } else if (child.nodeType === Node.TEXT_NODE && !Vtree.canIgnore(child)) {
+      return child;
+    }
+  }
+  return null;
+}
+
+// The elements whose content is not rendered as their children
+const REPLACED_ELEMENTS = new Set([
+  "audio",
+  "button",
+  "canvas",
+  "embed",
+  "iframe",
+  "img",
+  "input",
+  "meter",
+  "object",
+  "progress",
+  "select",
+  "textarea",
+  "video",
+]);
+
+/**
+ * The element in whose first line ::marker of the list item generated as an
+ * element is put (see ViewFactory.placeMarkerElement()), or null if the
+ * native ::marker is used instead.
+ */
+function markerElementTarget(
+  element: Element,
+  pseudos: CssCascade.ElementStyleMap,
+  styler: CssStyler.AbstractStyler,
+  context: Exprs.Context,
+  writingMode: string,
+  direction: string,
+): Element | null {
+  // The inside marker before a block is in its own line, as the native one
+  // is
+  if (
+    (pseudos["marker"]["list-style-position"] as CssCascade.CascadeValue)
+      ?.value !== Css.ident.outside
+  ) {
+    return element;
+  }
+  const value = (
+    style: CssCascade.ElementStyle,
+    name: string,
+  ): Css.Val | undefined => {
+    const val = CssCascade.getProp(style, name)?.value;
+    return val && !Css.isDefaultingValue(val) ? val : undefined;
+  };
+  const isOutOfFlow = (style: CssCascade.ElementStyle): boolean => {
+    const float = value(style, "float");
+    const position = value(style, "position");
+    const flow = value(style, "flow-into");
+    return (
+      (!!float && float !== Css.ident.none) ||
+      (!!position &&
+        position !== Css.ident.static &&
+        position !== Css.ident.relative) ||
+      (!!flow && flow !== Css.ident.none)
+    );
+  };
+  let target = element;
+  let targetPseudos: CssCascade.ElementStyleMap | undefined = pseudos;
+  for (;;) {
+    // The outside marker before ::before is in the line of ::before, unless
+    // ::before is a block
+    const before = targetPseudos?.["before"];
+    if (
+      before &&
+      Vtree.nonTrivialContent(
+        (before["content"] as CssCascade.CascadeValue | undefined)?.value,
+      ) &&
+      !isOutOfFlow(before)
+    ) {
+      return Display.isInlineLevel(value(before, "display") ?? Css.ident.inline)
+        ? target
+        : null;
+    }
+    const child = firstContentChild(target, styler);
+    if (child?.nodeType !== Node.ELEMENT_NODE) {
+      break;
+    }
+    const block = child as Element;
+    const style = styler.getStyle(block, false);
+    const display = value(style, "display") ?? Css.ident.inline;
+    if (Display.isInlineLevel(display)) {
+      break;
+    }
+    if (
+      (display !== Css.ident.block && display !== Css.ident.flow_root) ||
+      isOutOfFlow(style)
+    ) {
+      // E.g., a table, a nested list, or a block out of the flow
+      return null;
+    }
+    if (
+      block.namespaceURI !== Base.NS.XHTML ||
+      REPLACED_ELEMENTS.has(block.localName) ||
+      block.getAttribute("data-math-typeset") === "true" ||
+      (value(style, "behavior") ?? Css.ident.none) !== Css.ident.none
+    ) {
+      // A block whose content is not rendered as its children, e.g., SVG
+      return null;
+    }
+    const blockDirection = value(style, "direction");
+    if (
+      CssCascade.resolveWritingMode(
+        style as { [key: string]: CssCascade.CascadeValue },
+        context,
+        writingMode,
+      ) !== writingMode ||
+      (blockDirection && blockDirection.toString() !== direction)
+    ) {
+      // The lines of a block in another writing mode or direction do not
+      // start at the start edge of the list item
+      return null;
+    }
+    target = block;
+    targetPseudos = CssCascade.getStyleMap(style, "_pseudos");
+  }
+  // An empty block has no line for the marker
+  return target === element || firstContentChild(target, styler)
+    ? target
+    : null;
+}
+
+// Inherited properties that the browser's style of ::marker generated as an
+// element sets (see VivliostylePolyfillCss), the ones on which the line of
+// the marker depends, and shorthands of other ones
+const markerOwnInheritedProps = new Set([
+  "direction",
+  "font-variant",
+  "font-variant-numeric",
+  "text-indent",
+  "text-wrap",
+  "writing-mode",
+]);
+
+/**
+ * Make ::marker moved from the list item to the block that it starts with
+ * (see ViewFactory.placeMarkerElement()) inherit the properties from the
+ * list item, as the native ::marker does, instead of from the block, unless
+ * the marker has its own value. The inherited values are compared on probes
+ * with the font size of the marker in the list item and in the block, since
+ * some of them depend on the font size, e.g., a line height given as a
+ * number.
+ */
+function inheritMovedMarkerStyle(
+  marker: HTMLElement,
+  listItem: Element,
+  parent: Element,
+  ownStyle: CssCascade.ElementStyle,
+  computedStyle: { [key: string]: Css.Val },
+): void {
+  const document = marker.ownerDocument;
+  // The probes carry the marker's own values relative to the parent's, e.g.,
+  // a percentage or `bolder`
+  const relativeProps = ["font-size", "font-weight"];
+  const probes = [listItem, parent].map((container) => {
+    const probe = document.createElementNS(
+      Base.NS.XHTML,
+      "span",
+    ) as HTMLElement;
+    for (const name of relativeProps) {
+      const value = marker.style.getPropertyValue(name);
+      if (value) {
+        probe.style.setProperty(name, value);
+      }
+    }
+    container.appendChild(probe);
+    return probe;
+  });
+  const [listItemStyle, parentStyle] = probes.map((probe) =>
+    document.defaultView.getComputedStyle(probe),
+  );
+  // `inherit` and `unset` inherit from the list item too
+  const isOwn = (value: Css.Val | undefined): boolean =>
+    !!value &&
+    !(value instanceof Css.Ident && /^(inherit|unset)$/i.test(value.name));
+  for (const name in CssCascade.inheritedProps) {
+    if (
+      // The probe in the list item has the marker's own value resolved
+      // against the list item
+      !relativeProps.includes(name) &&
+      (isOwn(computedStyle[name]) ||
+        // The polyfilled ones are not in the computed style
+        isOwn(CssCascade.getProp(ownStyle, name)?.value) ||
+        markerOwnInheritedProps.has(name))
+    ) {
+      continue;
+    }
+    const value = listItemStyle.getPropertyValue(name);
+    if (value !== parentStyle.getPropertyValue(name)) {
+      marker.style.setProperty(name, value);
+    }
+  }
+  for (const probe of probes) {
+    probe.remove();
+  }
+}
+
 function applyWebKitMarkerFallback(computedStyle: {
   [key: string]: Css.Val;
 }): boolean {
@@ -227,6 +458,26 @@ function applyWebKitMarkerFallback(computedStyle: {
   }
 
   return false;
+}
+
+function textTransformForNode(context: Vtree.NodeContext) {
+  const parent = context.sourceNode.parentElement?.localName;
+  return parent === "style" ||
+    parent === "script" ||
+    parent === "textarea" ||
+    parent === "option"
+    ? undefined
+    : context.inheritedProps["text-transform"];
+}
+
+function precedingInlineText(context: Vtree.NodeContext): string {
+  const parent = context.parent?.viewNode;
+  if (!parent) return "";
+  const last = parent.lastChild;
+  if (last) return TextPolyfill.inlineNeighbor(last, true, true)?.data ?? "";
+  return context.parent.inline
+    ? (TextPolyfill.inlineNeighbor(parent, true)?.data ?? "")
+    : "";
 }
 
 export type CustomRenderer = (
@@ -362,6 +613,10 @@ export class ViewFactory
   exprContentListener: Vtree.ExprContentListener;
   private computedStyleParentFontSizeOverride: number | null = null;
   private computedStyleParentLineHeightOverride: number | null = null;
+  // The view element that the element being styled inherits from, if it is
+  // not the parent view element: the list item, for ::marker moved to the
+  // block that the list item starts with (see placeMarkerElement())
+  private computedStyleParentViewNodeOverride: Element | null = null;
 
   // provided by layout
   nodeContext: Vtree.NodeContext | null = null;
@@ -1765,6 +2020,7 @@ export class ViewFactory
   transferPolyfilledInheritedProps(
     nodeContext: Vtree.NodeContext,
     computedStyle: { [key: string]: Css.Val },
+    parentProps = nodeContext.parent?.inheritedProps,
   ) {
     const polyfilledInheritedProps =
       CssCascade.getPolyfilledInheritedProps().filter(
@@ -1772,10 +2028,10 @@ export class ViewFactory
       );
     if (polyfilledInheritedProps.length) {
       let props = nodeContext.inheritedProps;
-      if (nodeContext.parent) {
+      if (parentProps) {
         props = nodeContext.inheritedProps = {};
-        for (const n in nodeContext.parent.inheritedProps) {
-          props[n] = nodeContext.parent.inheritedProps[n];
+        for (const n in parentProps) {
+          props[n] = parentProps[n];
         }
       }
       polyfilledInheritedProps.forEach((name) => {
@@ -1804,7 +2060,14 @@ export class ViewFactory
           } else {
             props[name] = value;
           }
-          if (!["widows", "orphans"].includes(name)) {
+          if (
+            ![
+              "widows",
+              "orphans",
+              "text-transform",
+              "text-combine-upright",
+            ].includes(name)
+          ) {
             // Note: widows and orphans are polyfilled for page and
             // root multi-column, but they should be left to the browser
             // for multi-column boxes inside body. (Issue #1182)
@@ -1880,6 +2143,99 @@ export class ViewFactory
   /**
    * @return holding true if children should be processed
    */
+  /**
+   * Decide where ::marker of the list item that the cascade prepares to be
+   * generated as an element (see CascadeInstance.processMarkerElementProps())
+   * is put: in the first line of the list item, as the native ::marker is,
+   * which may be in the block that the list item starts with, or in the block
+   * that the block starts with, and so on. The blocks are known by their
+   * cascaded display, which is not known yet when the list item is cascaded.
+   * The marker put in a block is generated as ::marker of the block, with the
+   * style of the marker of the list item. If the marker cannot be put there,
+   * e.g., if the list item starts with a table or a nested list, the native
+   * ::marker is used instead.
+   * @returns the cascaded style of the element with the ::marker to generate
+   */
+  private placeMarkerElement(
+    nodeContext: Vtree.NodeContext,
+    element: Element,
+    elementStyle: CssCascade.ElementStyle,
+    computedStyle: { [key: string]: Css.Val },
+    styler: CssStyler.AbstractStyler,
+  ): CssCascade.ElementStyle {
+    const pseudos = CssCascade.getStyleMap(elementStyle, "_pseudos");
+    if (pseudos?.["marker"]) {
+      const target = markerElementTarget(
+        element,
+        pseudos,
+        styler,
+        this.context,
+        nodeContext.writingMode,
+        nodeContext.direction,
+      );
+      if (target) {
+        // No native marker
+        computedStyle["list-style-type"] = Css.ident.none;
+        computedStyle["list-style-image"] = Css.ident.none;
+        for (const name in computedStyle) {
+          if (name.startsWith("--viv-marker-")) {
+            delete computedStyle[name];
+          }
+        }
+      }
+      if (target === element) {
+        markerElementTargets.delete(element);
+        return elementStyle;
+      }
+      if (target) {
+        markerElementTargets.set(element, target);
+        movedMarkerHosts.set(target, element);
+      } else {
+        markerElementTargets.delete(element);
+      }
+      const { marker: _, ...otherPseudos } = pseudos;
+      return { ...elementStyle, _pseudos: otherPseudos };
+    }
+    const host = movedMarkerHosts.get(element);
+    if (host && markerElementTargets.get(host) === element) {
+      return {
+        ...elementStyle,
+        _pseudos: {
+          ...pseudos,
+          marker: CssCascade.getStyleMap(
+            styler.getStyle(host, false),
+            "_pseudos",
+          )["marker"],
+        },
+      };
+    }
+    return elementStyle;
+  }
+
+  /**
+   * The context of the list item whose ::marker is moved to the block that it
+   * starts with, if the element is the marker (see placeMarkerElement()).
+   */
+  private movedMarkerHostContext(
+    nodeContext: Vtree.NodeContext,
+    element: Element,
+  ): Vtree.NodeContext | null {
+    const owner = nodeContext.shadowContext?.owner;
+    if (!owner || PseudoElement.getPseudoName(element) !== "marker") {
+      return null;
+    }
+    const host = movedMarkerHosts.get(owner);
+    if (!host || markerElementTargets.get(host) !== owner) {
+      return null;
+    }
+    for (let nc = nodeContext.parent; nc; nc = nc.parent) {
+      if (nc.sourceNode === host) {
+        return nc;
+      }
+    }
+    return null;
+  }
+
   private async createElementView(
     nodeContext: Vtree.NodeContext,
     firstTime: boolean,
@@ -2031,8 +2387,21 @@ export class ViewFactory
       delete computedStyle["wrap-before"];
       delete computedStyle["wrap-after"];
     }
-    this.transferPolyfilledInheritedProps(nodeContext, computedStyle);
+    // ::marker moved from the list item to the block that it starts with
+    // inherits from the list item (see placeMarkerElement())
+    const markerHostContext = this.movedMarkerHostContext(nodeContext, element);
+    if (markerHostContext) {
+      nodeContext.inheritedProps = markerHostContext.inheritedProps;
+    }
+    this.transferPolyfilledInheritedProps(
+      nodeContext,
+      computedStyle,
+      markerHostContext?.inheritedProps,
+    );
     this.inheritLangAttribute(nodeContext);
+    if (markerHostContext) {
+      nodeContext.lang = markerHostContext.lang;
+    }
     if (computedStyle["direction"]) {
       nodeContext.direction = computedStyle["direction"].toString();
     }
@@ -2090,6 +2459,13 @@ export class ViewFactory
       !(blockSize === Css.ident.auto || Css.isDefaultingValue(blockSize));
     nodeContext.flexContainer =
       display === Css.ident.flex || isFixedSizeGridContainer;
+    elementStyle = this.placeMarkerElement(
+      nodeContext,
+      element,
+      elementStyle,
+      computedStyle,
+      styler,
+    );
     const shadowParam = await this.createShadows(
       nodeContext,
       element,
@@ -2160,6 +2536,21 @@ export class ViewFactory
         this.context,
       );
       footnoteDisplay = semanticFootnoteStyle.footnoteDisplay;
+      // The UA ::marker rule resets text-transform. Explicit inheritance
+      // is resolved when the marker properties are extracted.
+      const markerTransform = computedStyle["--viv-marker-text-transform"];
+      const marker = computedStyle["--viv-marker-content"];
+      if (marker && TextTransform.isFullWidth(markerTransform)) {
+        computedStyle["--viv-marker-source"] = marker;
+        computedStyle["--viv-marker-content"] = TextTransform.transformMarker(
+          marker,
+          markerTransform,
+          nodeContext.lang,
+          computedStyle["--viv-marker-white-space"]?.toString(),
+        );
+        computedStyle["--viv-marker-text-transform"] =
+          TextTransform.browserValue(markerTransform);
+      }
 
       const floatSideName =
         floatSide instanceof Css.SpaceList ||
@@ -2472,7 +2863,9 @@ export class ViewFactory
       const whiteSpaceCollapse = computedStyle["white-space-collapse"];
       if (whiteSpaceCollapse) {
         const whitespaceValue = Vtree.whitespaceFromCollapseValue(
-          whiteSpaceCollapse.toString(),
+          whiteSpaceCollapse === Css.ident.initial
+            ? "collapse"
+            : whiteSpaceCollapse.toString(),
         );
         if (whitespaceValue !== null) {
           nodeContext.whitespace = whitespaceValue;
@@ -3052,17 +3445,56 @@ export class ViewFactory
         }
 
         this.preprocessElementStyle(nodeContext, computedStyle);
-        this.applyComputedStyles(
-          result,
-          computedStyle,
-          nodeContext.whiteSpaceTrim,
-        );
+        // The relative lengths of the moved marker, e.g., `font-size: 0.8em`,
+        // are relative to the list item
+        this.computedStyleParentViewNodeOverride =
+          (markerHostContext?.viewNode as Element) ?? null;
+        try {
+          this.applyComputedStyles(
+            result,
+            computedStyle,
+            nodeContext.whiteSpaceTrim,
+          );
+        } finally {
+          this.computedStyleParentViewNodeOverride = null;
+        }
+        if (markerHostContext?.viewNode && nodeContext.parent?.viewNode) {
+          inheritMovedMarkerStyle(
+            result as HTMLElement,
+            markerHostContext.viewNode as Element,
+            nodeContext.parent.viewNode as Element,
+            elementStyle,
+            computedStyle,
+          );
+          if (markerHostContext.lang !== nodeContext.parent.lang) {
+            result.setAttribute("lang", markerHostContext.lang ?? "");
+          }
+        }
         this.applyWrapBeforeAfter(
           result,
           computedStyle,
           nodeContext,
           firstTime,
         );
+        if (
+          result.localName === "span" &&
+          TextTransform.isFullWidth(
+            nodeContext.inheritedProps["text-transform"],
+          )
+        ) {
+          Counters.markFullWidthCounter(
+            result,
+            nodeContext.inheritedProps["text-transform"].toString(),
+            nodeContext.lang,
+            nodeContext.whitespace,
+            JSON.stringify([
+              nodeContext.inheritedProps["text-autospace"]?.toString(),
+              nodeContext.inheritedProps["text-spacing-trim"]?.toString(),
+              nodeContext.inheritedProps["hanging-punctuation"]?.toString(),
+              nodeContext.vertical,
+            ]),
+          );
+        }
         RubyEmphasis.registerViewContext(result, nodeContext, position);
         if (computedStyle["ruby-position"]) {
           result.setAttribute(
@@ -3576,11 +4008,52 @@ export class ViewFactory
   ): Promise<boolean> {
     const preprocessedTextContent =
       await this.preprocessTextContent(nodeContext);
-    const offsetInNode = this.offsetInNode || 0;
-    const textContent = Diff.restoreNewText(preprocessedTextContent).slice(
-      offsetInNode,
-    );
-    this.viewNode = document.createTextNode(textContent);
+    let offsetInNode = this.offsetInNode || 0;
+    const peeled = nodeContext.pluginProps["peeledSourceOffset"];
+    if (Array.isArray(peeled)) {
+      const [sourceOffset, partial] = peeled as [number, number];
+      const mapping = Vtree.caseSources.get(preprocessedTextContent);
+      offsetInNode = mapping
+        ? Vtree.processedCaseOffset(mapping, sourceOffset, partial)
+        : sourceOffset;
+      this.offsetInNode = nodeContext.offsetInNode = offsetInNode;
+      delete nodeContext.pluginProps["peeledSourceOffset"];
+    }
+    const fullText = Diff.restoreNewText(preprocessedTextContent);
+    const textContent = fullText.slice(offsetInNode);
+    const textNode = document.createTextNode(textContent);
+    // `text-combine-upright: digits` in vertical HTML text (not SVG)
+    const combinedDigits =
+      TextCombineUpright.isVerticalTypographicMode(nodeContext.writingMode) &&
+      (nodeContext.parent?.viewNode as Element | undefined)?.namespaceURI ===
+        Base.NS.XHTML
+        ? TextCombineUpright.digitsLimit(
+            nodeContext.inheritedProps["text-combine-upright"],
+          )
+        : 0;
+    // The run of digits broken before this text continues in it
+    const preceding =
+      combinedDigits && /[0-9]+$/.exec(fullText.slice(0, offsetInNode));
+    if (preceding) {
+      TextCombineUpright.precedingDigits.set(textNode, preceding[0]);
+    }
+    if (TextTransform.isFullWidth(textTransformForNode(nodeContext))) {
+      // Whether a run of digits is combined depends on the whole run, which
+      // may start before this text (width conversion preserves the
+      // offsets)
+      const transformed = TextTransform.toFullWidth(
+        preceding ? fullText : textContent,
+        nodeContext.whitespace === Vtree.Whitespace.PRESERVE,
+        combinedDigits,
+      ).slice(preceding ? offsetInNode : 0);
+      if (transformed !== textContent) {
+        Vtree.untransformedText.set(textNode, textContent);
+        textNode.data = transformed;
+      }
+    }
+    const source = Vtree.caseSources.get(preprocessedTextContent);
+    if (source) Vtree.caseSources.set(textNode, source.slice(offsetInNode));
+    this.viewNode = textNode;
     if (this.whiteSpaceTrimRecordsNeeded) {
       WhiteSpaceTrim.registerViewText(
         this.styler,
@@ -3626,7 +4099,17 @@ export class ViewFactory
         viewParent,
       );
     }
+    const mapping: { source?: string[] } = {};
+    textContent = TextTransform.prepareCase(
+      textContent,
+      textTransformForNode(nodeContext),
+      nodeContext.parent?.lang,
+      () => precedingInlineText(nodeContext),
+      mapping,
+    );
     const preprocessedTextContent = Diff.diffChars(original, textContent);
+    if (mapping.source)
+      Vtree.caseSources.set(preprocessedTextContent, mapping.source);
     nodeContext.preprocessedTextContent = preprocessedTextContent;
     return preprocessedTextContent;
   }
@@ -3683,6 +4166,17 @@ export class ViewFactory
           Break.setBoxBreakFlag(parent, "text-start");
         }
         parent.appendChild(this.viewNode);
+        if (
+          parent.namespaceURI === Base.NS.SVG &&
+          this.viewNode.nodeType === 3 &&
+          ["text", "tspan", "textPath"].includes(parent.localName) &&
+          !TextTransform.nativeFullWidth &&
+          nodeContext.whitespace !== Vtree.Whitespace.PRESERVE &&
+          TextTransform.isFullWidth(textTransformForNode(nodeContext)) &&
+          /[ \t\n]/.test(this.viewNode.textContent)
+        ) {
+          TextPolyfill.widenSvgSpaces(this.viewNode as Text);
+        }
         if (this.viewNode.nodeType === 1) {
           const viewElement = this.viewNode as Element;
           if (this.whiteSpaceTrimUsed) {
@@ -4377,6 +4871,11 @@ export class ViewFactory
       if (!value || (value === Css.empty && !Css.isCustomPropName(propName))) {
         continue;
       }
+      if (propName === "text-transform") {
+        value = TextTransform.browserValue(value);
+      } else if (propName === "text-combine-upright") {
+        value = TextCombineUpright.browserValue(value);
+      }
       value = value.visit(
         new CssProp.UrlTransformVisitor(
           this.xmldoc.url,
@@ -4929,6 +5428,9 @@ export class ViewFactory
   }
 
   private getParentViewNode(): Element | null {
+    if (this.computedStyleParentViewNodeOverride) {
+      return this.computedStyleParentViewNodeOverride;
+    }
     return this.nodeContext?.parent?.viewNode?.nodeType === 1
       ? (this.nodeContext.parent.viewNode as Element)
       : null;
@@ -5219,6 +5721,15 @@ export class ViewFactory
         parent.removeChild(nodeContext.viewNode);
       }
     }
+    // The rebuilt text outside ::first-letter/::first-line may have a
+    // different case mapping. Resume at the corresponding source boundary,
+    // within the expansion of a character if a line breaks inside it.
+    const source =
+      nodeContext.preprocessedTextContent &&
+      Vtree.caseSources.get(nodeContext.preprocessedTextContent);
+    const sourceOffset = source
+      ? Vtree.sourceCaseOffset(source, offsetInNode)
+      : [offsetInNode, 0];
     const boxOffset = nodeContext.boxOffset + nodeOffset;
 
     // arr collects the chain strictly below its container, innermost first
@@ -5255,6 +5766,14 @@ export class ViewFactory
         parentContext && Vtree.blockContainerForChildrenOf(parentContext);
       if (i == 0) {
         child.offsetInNode = offsetInNode;
+        if (
+          !after &&
+          pn.sourceNode.nodeType === 3 &&
+          (source ||
+            TextTransform.isFullWidth(child.inheritedProps["text-transform"]))
+        ) {
+          child.pluginProps["peeledSourceOffset"] = sourceOffset;
+        }
         child.after = after;
       }
       child.shadowType = pn.shadowType;
@@ -5420,6 +5939,25 @@ export class ViewFactory
         if (this.whiteSpaceTrimUsed) {
           WhiteSpaceTrim.trimGeneratedContent(span);
         }
+        const childTransform = childComputedStyle["text-transform"];
+        const transform =
+          !childTransform ||
+          childTransform === Css.ident.inherit ||
+          childTransform === Css.ident.unset
+            ? computedStyle["text-transform"]
+            : childTransform;
+        if (TextTransform.isFullWidth(transform)) {
+          Counters.markGeneratedCounters(
+            span,
+            transform,
+            Base.getLangAttribute(this.xmldoc.root),
+          );
+          TextPolyfill.transformGeneratedContent(
+            span,
+            transform,
+            Base.getLangAttribute(this.xmldoc.root),
+          );
+        }
       }
     } finally {
       this.computedStyleParentFontSizeOverride = prevFontSizeOverride;
@@ -5514,6 +6052,7 @@ export class ViewFactory
   processFragmentedBlockEdge(
     nodeContext: Vtree.NodeContext,
     column: Layout.Column,
+    forcedBreak = false,
   ) {
     const nodeContext1 =
       !nodeContext.inline && nodeContext.after
@@ -5569,7 +6108,7 @@ export class ViewFactory
         }
         this.adjustFragmentedBlockSize(elem, nc, column);
         if (!blockNestCount++) {
-          if (nc !== nodeContext1) {
+          if (nc !== nodeContext1 && !forcedBreak) {
             const { textAlign } = this.viewport.window.getComputedStyle(elem);
             if (textAlign === "justify" && !isBeforeBlock) {
               // Workaround for the problem that text-align-last:justify is
@@ -5816,6 +6355,7 @@ export class ViewFactory
   ): boolean {
     return (
       nodePosition1.offsetInNode === nodePosition2.offsetInNode &&
+      nodePosition1.processedOffset === nodePosition2.processedOffset &&
       nodePosition1.after == nodePosition2.after &&
       nodePosition1.steps.length === nodePosition2.steps.length &&
       nodePosition1.steps.every((step1, i) => {

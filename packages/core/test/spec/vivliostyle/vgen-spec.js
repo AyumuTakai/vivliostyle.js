@@ -49,6 +49,7 @@ describe("vgen", function () {
     function createNodeContext(text) {
       return {
         sourceNode: { textContent: text },
+        inheritedProps: {},
         preprocessedTextContent: null,
       };
     }

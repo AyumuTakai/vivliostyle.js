@@ -1164,10 +1164,14 @@ export namespace Vtree {
     ): Promise<NodeContext>;
     /**
      * Process a block-end edge of a fragmented block.
+     * @param forcedBreak The edge is at a forced break, which is between
+     *     block-level boxes: the line before it ends its block and is not
+     *     treated as a line continuing after the break.
      */
     processFragmentedBlockEdge(
       nodeContext: NodeContext,
       column: Layout.Column,
+      forcedBreak?: boolean,
     ): void;
     convertLengthToPx(
       numeric: Css.Numeric,
@@ -1235,6 +1239,8 @@ export namespace Vtree {
   };
 
   export type NodePosition = {
+    // Exact position inside a case expansion, which has no source boundary.
+    processedOffset?: number;
     steps: [...NodePositionStep[], RootNodePositionStep];
     offsetInNode: number;
     after: boolean;

@@ -1712,6 +1712,7 @@ describe("epub", function () {
 
     it("reuses the requested slot when a final-page rerender shrinks the spine", function (done) {
       var view = Object.create(adapt_epub.OPFView.prototype);
+      view.pageRenderCounts = new WeakMap();
       var page = {
         spineIndex: 0,
         offset: 15,
@@ -1895,6 +1896,7 @@ describe("epub", function () {
 
     it("returns the surviving page and its position after a recursive rerender shrinks pagination", function (done) {
       var view = Object.create(adapt_epub.OPFView.prototype);
+      view.pageRenderCounts = new WeakMap();
       var oldPage = {
         spineIndex: 0,
         offset: 100,
@@ -1969,6 +1971,7 @@ describe("epub", function () {
 
     it("defers final-page completion while a counter scope is still pushed", function (done) {
       var view = Object.create(adapt_epub.OPFView.prototype);
+      view.pageRenderCounts = new WeakMap();
       var page = {
         spineIndex: 0,
         offset: 0,
@@ -3169,6 +3172,7 @@ describe("epub", function () {
 
     it("reports the initial render fraction against the whole publication, not just the first document", function (done) {
       var view = createFakeView([100, 100, 100]);
+      view.pageRenderCounts = new WeakMap();
       // renderSinglePage() dependencies, stubbed to isolate the collect + report
       view.counterStore = {
         finishPage: function () {},
@@ -3235,6 +3239,7 @@ describe("epub", function () {
 
     it("waits for the content of object and embed elements before hiding the page", async function () {
       var view = createFakeView([100]);
+      view.pageRenderCounts = new WeakMap();
       var events = [];
       var resolveContent;
       var fetcher = {

@@ -17,7 +17,14 @@
  * @fileoverview LayoutRetryers - Definitions of LayoutRetryer.
  */
 import * as Asserts from "./asserts";
+import * as Base from "./base";
 import { Layout, Vtree } from "./types";
+
+/**
+ * The number of times a layout is retried before the retries are taken for an
+ * endless loop (Issue #2405). The test files need at most 7 retries.
+ */
+const MAX_LAYOUT_RETRIES = 1000;
 
 /**
  * @abstract
@@ -41,7 +48,12 @@ export abstract class AbstractLayoutRetryer {
     nodeContext: Vtree.NodeContext,
     column: Layout.Column,
   ): Promise<Vtree.NodeContext | null> {
-    for (;;) {
+    for (let retryCount = 0; ; retryCount++) {
+      if (retryCount > MAX_LAYOUT_RETRIES) {
+        throw new Base.LayoutLoopError(
+          `Layout loop detected: the layout was retried ${MAX_LAYOUT_RETRIES} times`,
+        );
+      }
       this.saveState(nodeContext, column);
       const mode = this.resolveLayoutMode(nodeContext);
       const positionAfter = await mode.doLayout(nodeContext, column);

@@ -359,7 +359,7 @@ right = APLENGTH;
 table-layout = auto | fixed;
 text-align = left | right | center | justify | start | end | match-parent | inside | outside;
 text-indent = PLENGTH;
-text-transform = capitalize | uppercase | lowercase | none;
+text-transform = none | [[ capitalize | uppercase | lowercase ] || full-width ];
 top = APLENGTH;
 vertical-align = baseline | sub | super | top | text-top | middle | bottom | text-bottom | PLENGTH;
 visibility = visible | hidden | collapse;
@@ -579,7 +579,7 @@ text-overflow = [clip | ellipsis | STRING]{1,2};
 
 /* CSS Writing Modes */
 [epub,webkit]text-combine = none | horizontal;
-text-combine-upright = none | all; /* relaxed */
+text-combine-upright = none | all | [ digits POS_INT? ]; /* relaxed */
 [epub,webkit]text-orientation = mixed | upright | sideways-right | sideways-left | sideways | use-glyph-orientation /* the following values are kept for backward-compatibility */ | vertical-right | rotate-right | rotate-left | rotate-normal | auto;
 unicode-bidi = normal | embed | isolate | bidi-override | isolate-override | plaintext;
 [epub,webkit]writing-mode = horizontal-tb | vertical-rl | vertical-lr | sideways-rl | sideways-lr | lr-tb | rl-tb | tb-rl | lr | rl | tb;
@@ -1212,6 +1212,7 @@ textarea,
 input,
 select {
   display: inline-block;
+  text-transform: none;
 }
 big {
   font-size: 1.17em;
@@ -1589,6 +1590,14 @@ span.viv-anonymous-block {
   font-family: "-viv-ts-sp";
   src: url("data:font/woff2;base64,d09GMgABAAAAAADsAAoAAAAAAhwAAACkAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAABmAANAoUNgE2AiQDDAsIAAQgBQYHLhuDATAvDuxmH09wwcdQfVXDjoN4/uuenbvv/WombeKVxJoJmsgSDAIMQBNI2364+oJVIbt1VpdteYNucBxRTKkHHAAtsOCiG02Dh+ybQCFXG3XLx6aFAW6lt2nu/R/sYAIAJhgonJTgpE20Fsy1eGx9BUCBHYJCAxpAKsezAIKwvzuuv0MdwOvy2w0RlAHC9crGWiIAgIIGCEoJGCTsDC4sx/ZMAAA=") format("woff2");
 }
+/* Keep collapsible spaces collapsible, with a 1em advance after collapsing. */
+viv-ts-space {
+  font-family: "-viv-ts-sp";
+  word-spacing: 0.5em;
+  text-orientation: mixed;
+  text-rendering: geometricPrecision;
+  line-height: 0;
+}
 viv-ts-open.viv-ts-auto > viv-ts-inner,
 viv-ts-open.viv-ts-trim > viv-ts-inner {
   margin-inline-start: -0.5em;
@@ -1632,6 +1641,7 @@ viv-ts-close.viv-ts-auto::after,
 viv-ts-close.viv-hang-end::after {
   content: " ";
   font: 1em/0 "-viv-ts-sp";
+  text-transform: none;
   text-rendering: geometricPrecision;
   word-spacing: normal;
   letter-spacing: normal;
@@ -1655,7 +1665,13 @@ viv-ts-close[data-viv-ts-trim-all][data-viv-ts-middle].viv-hang-end:not(.viv-han
 viv-ts-open.viv-hang-first > viv-ts-inner {
   margin-inline-start: calc(-1 * var(--viv-ts-shift));
 }
+/* text-combine-upright: digits (see TextCombineUpright) */
+viv-tcy {
+  text-combine-upright: all;
+  text-transform: none;
+}
 viv-ts-thin-sp::after {
+  text-transform: none;
   content: " ";
   font: 1em/0 "-viv-ts-sp";
   /* 0.5em space - 0.375em = 0.125em */
@@ -1712,6 +1728,21 @@ span[data-viv-leader] {
   font-variant-numeric: tabular-nums;
   white-space: pre;
   text-transform: none;
+}
+/* ::marker generated as an element (see
+   CascadeInstance.processMarkerElementProps()) */
+[data-adapt-pseudo="marker"] {
+  unicode-bidi: isolate;
+  font-variant-numeric: tabular-nums;
+  text-indent: 0;
+  user-select: none;
+}
+[data-adapt-pseudo="marker"]._viv-marker-outside {
+  inline-size: 0;
+  justify-content: flex-end;
+}
+[data-adapt-pseudo="marker"] > ._viv-marker-outside-content {
+  flex: none;
 }
 /* ::footnote-marker inherits --viv-marker-content from the footnote element */
 .-vivliostyle-footnote-content::marker {

@@ -436,6 +436,50 @@ export function setBreakInsertedText(
   }
 }
 
+// Preserve the text before width conversion for target-text(), including
+// when the spacing polyfill splits it or a page break truncates it.
+// Only nodes with special case mappings need this extra map. Each view
+// code unit carries its source string (empty for expansion continuations).
+export const caseSources = new WeakMap<Diff.Change[] | Text, string[]>();
+
+/** Split a processed offset into the source offset of the character it falls
+ * in and the code units of that character's expansion before it. */
+export function sourceCaseOffset(
+  mapping: string[],
+  processedOffset: number,
+): [number, number] {
+  let start = processedOffset;
+  while (start > 0 && mapping[start] === "") start--;
+  return [mapping.slice(0, start).join("").length, processedOffset - start];
+}
+
+/** Translate a source boundary into the rebuilt run, including all
+ * continuation code units of the last consumed character, then move into
+ * the expansion of the next character by `partial` code units if it still
+ * has as many. */
+export function processedCaseOffset(
+  mapping: string[],
+  sourceOffset: number,
+  partial = 0,
+): number {
+  let processed = 0;
+  while (
+    processed < mapping.length &&
+    (sourceOffset > 0 || !mapping[processed])
+  ) {
+    sourceOffset -= mapping[processed++].length;
+  }
+  while (partial-- > 0 && mapping[processed + 1] === "") processed++;
+  return processed;
+}
+
+export const untransformedText = new WeakMap<Text, string>();
+
+// Width conversion preserves UTF-16 offsets, including after truncation.
+export function getUntransformedText(node: Text): string {
+  return untransformedText.get(node)?.slice(0, node.length) ?? node.data;
+}
+
 /**
  * The source text of a view text node, without the text written at a break
  * (Issue #2329).
@@ -443,10 +487,14 @@ export function setBreakInsertedText(
 export function getSourceText(textNode: Text): string {
   const data = textNode.data;
   const record = breakInsertedTexts.get(textNode);
+  const source = caseSources.get(textNode);
+  const original = getUntransformedText(textNode);
+  const prefix = (end: number) =>
+    source ? source.slice(0, end).join("") : original.slice(0, end);
   if (!record || !data.endsWith(record.inserted)) {
-    return data;
+    return source ? prefix(data.length) : original;
   }
-  return data.slice(0, data.length - record.inserted.length) + record.replaced;
+  return prefix(data.length - record.inserted.length) + record.replaced;
 }
 
 export class Flow {
@@ -563,6 +611,7 @@ export function isSameNodePosition(
   }
   if (
     np1.offsetInNode !== np2.offsetInNode ||
+    np1.processedOffset !== np2.processedOffset ||
     np1.after !== np2.after ||
     np1.steps.length !== np2.steps.length
   ) {
@@ -1034,6 +1083,10 @@ export class NodeContext implements Vtree.NodeContext {
     return {
       steps: [...steps, toRootNodePositionStep(nc)],
       offsetInNode: actualOffsetInNode,
+      ...(this.preprocessedTextContent &&
+      caseSources.has(this.preprocessedTextContent)
+        ? { processedOffset: this.offsetInNode }
+        : {}),
       after: this.after,
       preprocessedTextContent: this.preprocessedTextContent,
     };
@@ -1344,17 +1397,25 @@ export class LayoutPosition {
    * formatting contexts at the positions are concerned, e.g. a table whose
    * column widths changed when its start was laid out again (Issue #2346), or
    * whose broken cells are broken at other positions (Issue #2354).
+   * @param nodePositions Other positions after which to compare the content
+   *     as well, e.g. those where page floats continue, with their states in
+   *     formattingContextStates too
+   * @param otherNodePositions The corresponding positions of the other
    */
-  hasSameFormattingContextLayouts(other: LayoutPosition): boolean {
+  hasSameFormattingContextLayouts(
+    other: LayoutPosition,
+    nodePositions: Vtree.NodePosition[] = [],
+    otherNodePositions: Vtree.NodePosition[] = [],
+  ): boolean {
     // The steps of a box and its descendants can share a formatting context,
     // e.g. those of a table, its row group and row: compare each pair once.
     const comparedPairs = new Map<FormattingContext, Set<FormattingContext>>();
     const isSameLayout = (
-      chunkPosition: Vtree.ChunkPosition,
-      otherChunkPosition: Vtree.ChunkPosition,
+      nodePosition: Vtree.NodePosition,
+      otherNodePosition: Vtree.NodePosition,
     ): boolean => {
-      const steps = chunkPosition.primary.steps;
-      const otherSteps = otherChunkPosition.primary.steps;
+      const steps = nodePosition.steps;
+      const otherSteps = otherNodePosition.steps;
       for (let j = 0; j < steps.length && j < otherSteps.length; j++) {
         const fc = steps[j].formattingContext;
         const otherFc = otherSteps[j].formattingContext;
@@ -1395,7 +1456,7 @@ export class LayoutPosition {
         for (let k = 0; k < nested.length; k++) {
           if (
             !nested[k].isSamePosition(otherNested[k]) ||
-            !isSameLayout(nested[k], otherNested[k])
+            !isSameLayout(nested[k].primary, otherNested[k].primary)
           ) {
             return false;
           }
@@ -1409,12 +1470,21 @@ export class LayoutPosition {
       for (let i = 0; i < positions.length && i < otherPositions.length; i++) {
         if (
           !isSameLayout(
-            positions[i].chunkPosition,
-            otherPositions[i].chunkPosition,
+            positions[i].chunkPosition.primary,
+            otherPositions[i].chunkPosition.primary,
           )
         ) {
           return false;
         }
+      }
+    }
+    for (
+      let i = 0;
+      i < nodePositions.length && i < otherNodePositions.length;
+      i++
+    ) {
+      if (!isSameLayout(nodePositions[i], otherNodePositions[i])) {
+        return false;
       }
     }
     return true;

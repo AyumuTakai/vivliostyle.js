@@ -1570,6 +1570,14 @@ export type OPFViewItem = {
   pageCounterStarts: CssCascade.CounterValues[];
 };
 
+/**
+ * The number of times a page is laid out in a layout of its document, e.g.
+ * again when the values of the cross-references on it change, before the
+ * relayouts are taken for an endless loop. The test files need at most 16, and
+ * a publication of 120 documents with a table of contents 33.
+ */
+const MAX_PAGE_RENDERS = 1000;
+
 type DeferredReferencePage = {
   viewItem: OPFViewItem;
   page: Vtree.Page;
@@ -1585,6 +1593,11 @@ export class OPFView implements Vgen.CustomRendererFactory {
    * `spineItems` to load the spine item again.
    */
   spineItemLoading: (Promise<OPFViewItem> | null)[] = [];
+  /**
+   * The number of times each page of a layout of a document has been laid out,
+   * indexed by page index.
+   */
+  private pageRenderCounts: WeakMap<OPFViewItem, number[]> = new WeakMap();
   pref: Exprs.Preferences;
   clientLayout: Vgen.DefaultClientLayout;
   counterStore: Counters.CounterStore;
@@ -3011,6 +3024,13 @@ export class OPFView implements Vgen.CustomRendererFactory {
     signal?: AbortSignal,
   ): Promise<RenderSinglePageResult> {
     const pageIndexToRender = pos ? Math.max(pos.page, 0) : 0;
+    let renderCounts = this.pageRenderCounts.get(viewItem);
+    if (!renderCounts) {
+      renderCounts = [];
+      this.pageRenderCounts.set(viewItem, renderCounts);
+    }
+    const renderCount = (renderCounts[pageIndexToRender] ?? 0) + 1;
+    renderCounts[pageIndexToRender] = renderCount;
     const pageNumberContextDepth =
       viewItem.instance.getPageNumberContextDepth();
     // Issue #2013: preserve the current render slot's page number so
@@ -3019,6 +3039,11 @@ export class OPFView implements Vgen.CustomRendererFactory {
     // Unwind this fallback page-number context also when an error is thrown
     // (or the rendering is canceled).
     try {
+      if (renderCount > MAX_PAGE_RENDERS) {
+        throw new Base.LayoutLoopError(
+          `Layout loop detected: the page was laid out ${MAX_PAGE_RENDERS} times`,
+        );
+      }
       const inCounterResolveScopeAtStart = this.isInCounterResolveScope();
       const oldPage = this.preparePageCountersForRender(
         viewItem,
@@ -3153,6 +3178,11 @@ export class OPFView implements Vgen.CustomRendererFactory {
         pageAndPosition: makePageAndPosition(resolvedPage, resolvedPageIndex),
         nextLayoutPosition: resolvedNextPosition,
       };
+    } catch (err) {
+      if (err instanceof Base.LayoutLoopError) {
+        err.locate(pageIndexToRender + 1, viewItem.item.src);
+      }
+      throw err;
     } finally {
       viewItem.instance.restorePageNumberContextDepth(pageNumberContextDepth);
     }

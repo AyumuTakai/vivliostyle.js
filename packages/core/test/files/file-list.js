@@ -1007,6 +1007,14 @@ module.exports = [
     category: "Text spacing",
     files: [
       {
+        file: "text-spacing/text-transform-full-width.html",
+        title: "text-transform: full-width (Issue #2393)",
+      },
+      {
+        file: "text-spacing/marker-text-spacing.html",
+        title: "::marker text-spacing-trim (Issue #2394)",
+      },
+      {
         file: "text-spacing/text-spacing-ja.html",
         title: "Text Spacing (Japanese, PR #814)",
       },
@@ -1241,6 +1249,18 @@ module.exports = [
   {
     category: "Writing modes",
     files: [
+      {
+        file: "text-combine-upright/digits.html",
+        title: "text-combine-upright: digits (Issue #2394)",
+      },
+      {
+        file: "text-combine-upright/digits-break.html",
+        title: "text-combine-upright: digits at page breaks (Issue #2394)",
+      },
+      {
+        file: "text-combine-upright/digits-marker.html",
+        title: "text-combine-upright: digits on ::marker (Issue #2394)",
+      },
       {
         file: "writing-mode/orthogonal-inline-block-and-layout-items.html",
         title: "Orthogonal inline blocks and nested layout items (PR #2240)",
@@ -1793,6 +1813,11 @@ module.exports = [
         title: "box-decoration-break (PR #250)",
       },
       {
+        file: "forced-break-box-decoration.html",
+        title:
+          "Box decorations of a box fragment before a forced break (Issue #2392)",
+      },
+      {
         file: "flowchunk_overflow_bug.html",
         title: "Flowchunk overflow bug (PR #361)",
       },
@@ -2031,6 +2056,16 @@ module.exports = [
         file: "table/table-nested-table-row-split-multicol-page-end.html",
         title:
           "Table row with a nested table split at a page end in a multi-column element (Issue #2365)",
+      },
+      {
+        file: "table/pseudo-element-table-page-break.html",
+        title:
+          "Page break at a ::before or ::after with display: table (Issue #2405)",
+      },
+      {
+        file: "table/table-row-broken-across-many-pages.html",
+        title:
+          "Table row broken across more than 100 pages, in the flow and in a page float (PR #2407)",
       },
     ],
   },

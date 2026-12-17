@@ -26,6 +26,8 @@ import * as NativeTextSpacing from "./native-text-spacing";
 import * as Plugin from "./plugin";
 import * as PseudoElement from "./pseudo-element";
 import * as RangeClientRects from "./range-client-rects";
+import * as TextCombineUpright from "./text-combine-upright";
+import * as TextTransform from "./text-transform";
 import * as Vtree from "./vtree";
 
 type PropertyValue = string | number | Css.Val | undefined;
@@ -346,27 +348,6 @@ function isTextSpacingNone(
   );
 }
 
-function normalizeLang(lang: string | null | undefined): string | null {
-  if (lang) {
-    // Normalize CJK lang
-    lang = lang.toLowerCase();
-    if (/^zh\b.*-(hant|tw|hk)\b/.test(lang)) {
-      return "zh-hant";
-    }
-    if (/^zh\b/.test(lang)) {
-      return "zh-hans";
-    }
-    if (/^ja\b/.test(lang)) {
-      return "ja";
-    }
-    if (/^ko\b/.test(lang)) {
-      return "ko";
-    }
-    return lang;
-  }
-  return null;
-}
-
 /**
  * Check if the element with the display value lets its content participate in
  * the inline formatting context of its parent: it generates no box or an
@@ -637,7 +618,7 @@ type Spacing = {
   nativeTrim: boolean;
   hangingPunctuation: HangingPunctuation;
   chromiumVoTrFallback: boolean;
-  // The normalized language of the text (see normalizeLang())
+  // The normalized language of the text (see NativeTextSpacing.normalizeLang())
   lang: string | null;
 };
 
@@ -1710,6 +1691,7 @@ function splitTextNode(node: Text, offsets: number[]): Text[] {
   }
   const data = node.data;
   const nodes = [node];
+  const original = Vtree.untransformedText.get(node);
   // Build the following text nodes off-tree instead of repeatedly splitting
   // the original node.
   const fragment = node.ownerDocument.createDocumentFragment();
@@ -1717,6 +1699,15 @@ function splitTextNode(node: Text, offsets: number[]): Text[] {
     const sibling = node.ownerDocument.createTextNode(
       data.slice(offset, offsets[i + 1]),
     );
+    if (original) {
+      Vtree.untransformedText.set(
+        sibling,
+        original.slice(offset, offsets[i + 1]),
+      );
+    }
+    const source = Vtree.caseSources.get(node);
+    if (source)
+      Vtree.caseSources.set(sibling, source.slice(offset, offsets[i + 1]));
     fragment.appendChild(sibling);
     nodes.push(sibling);
   });
@@ -1784,6 +1775,278 @@ function getLookaheadLimit(textNode: Text, vertical: boolean): number {
   return low;
 }
 
+// Give only the spaces that survive the browser's white-space processing
+// a full advance. Replacing them with U+3000 before layout would prevent
+// collapsing across inline boundaries and trimming at line edges.
+function wrapCollapsibleSpaces(
+  node: Text,
+  whitespace: Vtree.Whitespace,
+  split: (offsets: number[]) => Text[],
+  limit = node.length,
+  wordSpacing = getComputedStyle(node.parentElement).wordSpacing,
+): void {
+  if (
+    TextTransform.nativeFullWidth ||
+    whitespace === Vtree.Whitespace.PRESERVE ||
+    node.parentElement.localName === "viv-ts-space"
+  ) {
+    return;
+  }
+  const pattern =
+    whitespace === Vtree.Whitespace.NEWLINE ? /[ \t]+/g : /[ \t\r\n\f]+/g;
+  const offsets: number[] = [];
+  for (const match of node.data.matchAll(pattern)) {
+    if (match.index >= limit) break;
+    offsets.push(match.index, match.index + match[0].length);
+  }
+  if (!offsets.length) {
+    return;
+  }
+
+  const nodes = split(offsets.filter((i) => i > 0 && i < node.length));
+  for (let i = offsets[0] === 0 ? 0 : 1; i < nodes.length; i += 2) {
+    const svg = node.parentElement.namespaceURI === Base.NS.SVG;
+    const space = svg
+      ? (node.ownerDocument.createElementNS(
+          Base.NS.SVG,
+          "tspan",
+        ) as SVGTSpanElement)
+      : node.ownerDocument.createElement("viv-ts-space");
+    if (svg) {
+      space.style.fontFamily = '"-viv-ts-sp"';
+      // WebKit ignores word-spacing on SVG text. The space font has
+      // a half-em advance, so double its size for a one-em space.
+      space.style.fontSize = "2em";
+    } else if (
+      wordSpacing &&
+      wordSpacing !== "normal" &&
+      wordSpacing !== "0px"
+    ) {
+      space.style.wordSpacing = `calc(0.5em + ${wordSpacing})`;
+    }
+    nodes[i].before(space);
+    space.appendChild(nodes[i]);
+  }
+}
+
+/**
+ * Whitespace-only text is rendered only between inline content. Elsewhere,
+ * e.g., between blocks, table cells or flex items, an element wrapping it
+ * would be rendered as an item or a cell, or as content.
+ */
+function isBetweenInlineContent(node: Text): boolean {
+  const isInline = (n: Node | null) =>
+    n?.nodeType === 3 ||
+    (n?.nodeType === 1 &&
+      /^(inline|ruby|contents)/.test(getComputedStyle(n as Element).display));
+  return [true, false].every((before) => {
+    const sibling = (n: Node) => (before ? n.previousSibling : n.nextSibling);
+    let n: Node = node;
+    // Look through inline ancestors, e.g., a space alone in a span
+    while (!sibling(n) && isInline(n.parentElement)) n = n.parentElement!;
+    return isInline(sibling(n));
+  });
+}
+
+export function generatedWhitespace(element: Element): Vtree.Whitespace {
+  const style = getComputedStyle(element);
+  return (
+    Vtree.whitespaceFromCollapseValue(style.whiteSpaceCollapse || "") ??
+    Vtree.whitespaceFromPropertyValue(style.whiteSpace) ??
+    Vtree.Whitespace.IGNORE
+  );
+}
+
+// Walk the rendered inline tree, not hidden or detached source siblings.
+export function inlineNeighbor(
+  node: Node,
+  before: boolean,
+  includeSelf = false,
+): Text | null {
+  const sibling = (n: Node) => (before ? n.previousSibling : n.nextSibling);
+  const edge = (n: Node) => (before ? n.lastChild : n.firstChild);
+  let current: Node | null = node;
+  let descend = includeSelf;
+  while (current) {
+    if (descend) {
+      if (current.nodeType === 3 && current.textContent) return current as Text;
+      if (current.nodeType === 1) {
+        const el = current as HTMLElement;
+        const display = el.style?.display;
+        if (
+          el.localName === "br" ||
+          (display && !["inline", "contents", "none"].includes(display))
+        )
+          return null;
+        if (
+          display !== "none" &&
+          !["style", "script"].includes(el.localName) &&
+          edge(el)
+        ) {
+          current = edge(el);
+          continue;
+        }
+      }
+    }
+    const next = sibling(current);
+    if (next) {
+      current = next;
+      descend = true;
+      continue;
+    }
+    const parent: HTMLElement | null = current.parentElement;
+    if (
+      !parent ||
+      !["inline", "contents"].includes(
+        parent.style.display ||
+          (parent.localName === "span" || parent.localName.startsWith("viv-")
+            ? "inline"
+            : "block"),
+      )
+    )
+      return null;
+    current = parent;
+    descend = false;
+  }
+  return null;
+}
+
+export function widenSvgSpaces(node: Text): void {
+  wrapCollapsibleSpaces(node, Vtree.Whitespace.IGNORE, (offsets) =>
+    splitTextNode(node, offsets),
+  );
+}
+
+/** Page margins and @footnote::before bypass normal text node creation. */
+export function transformGeneratedContent(
+  element: Element,
+  textTransform: Css.Val | string,
+  lang: string | null,
+  whitespace = generatedWhitespace(element),
+): void {
+  const walker = element.ownerDocument.createTreeWalker(
+    element,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+    {
+      acceptNode(node) {
+        if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+        // Skip embedded clones, but still allow updating a counter within one.
+        return (node as Element).matches(
+          "[data-viv-running-clone],style,script",
+        )
+          ? NodeFilter.FILTER_REJECT
+          : NodeFilter.FILTER_SKIP;
+      },
+    },
+  );
+  const nodes: Text[] = [];
+  while (walker.nextNode()) {
+    nodes.push(walker.currentNode as Text);
+  }
+  const runs = nodes.map((node) => ({
+    node,
+    wordSpacing: getComputedStyle(node.parentElement).wordSpacing,
+  }));
+  for (const { node, wordSpacing } of runs) {
+    const mapping: { source?: string[] } = {};
+    const prepared = TextTransform.prepareCase(
+      node.data,
+      textTransform,
+      lang,
+      () => inlineNeighbor(node, true)?.data ?? "",
+      mapping,
+    );
+    if (mapping.source) Vtree.caseSources.set(node, mapping.source);
+    node.data = TextTransform.toFullWidth(
+      prepared,
+      whitespace === Vtree.Whitespace.PRESERVE,
+    );
+    if (prepared !== node.data) Vtree.untransformedText.set(node, prepared);
+    wrapCollapsibleSpaces(
+      node,
+      whitespace,
+      (offsets) => splitTextNode(node, offsets),
+      node.length,
+      wordSpacing,
+    );
+  }
+}
+
+/**
+ * The outside marker generated as an element (see
+ * CascadeInstance.processMarkerElementProps()) that contains the node. The
+ * text of the list item after it is at the start of the line, as it is after
+ * the native outside ::marker.
+ */
+function outsideMarkerOf(node: Node | null | undefined): HTMLElement | null {
+  const element =
+    node?.nodeType === Node.ELEMENT_NODE
+      ? (node as Element)
+      : node?.parentElement;
+  return element?.closest(`.${PseudoElement.MARKER_OUTSIDE_CLASS}`) ?? null;
+}
+
+/**
+ * Put each outside marker generated as an element (see
+ * CascadeInstance.processMarkerElementProps()) at the start edge of the
+ * content box of its list item, as the native outside marker is, regardless
+ * of `text-indent` and `text-align` of the first line, and of the margin,
+ * border, and padding of the block containing the first line. It is shifted
+ * with relative positioning, which does not change the line.
+ */
+function alignOutsideMarkers(checkPoints: Vtree.RenderedNodeContext[]): void {
+  const markers = new Set<HTMLElement>();
+  for (const p of checkPoints) {
+    const marker = outsideMarkerOf(p.viewNode);
+    if (marker?.parentElement) {
+      markers.add(marker);
+    }
+  }
+  for (const marker of markers) {
+    const window = marker.ownerDocument.defaultView;
+    // The marker may be in the first block of the list item
+    let item = marker.parentElement;
+    while (
+      item.parentElement &&
+      !window.getComputedStyle(item).display.includes("list-item")
+    ) {
+      item = item.parentElement;
+    }
+    marker.style.removeProperty("position");
+    marker.style.removeProperty("inset-inline-start");
+    const style = window.getComputedStyle(item);
+    const vertical = !style.writingMode.startsWith("horizontal");
+    const reverse = style.direction === "rtl";
+    const itemRect = item.getBoundingClientRect();
+    const markerRect = marker.getBoundingClientRect();
+    // The page may be scaled by the viewer. Measure the scale with the page
+    // container, whose integral offsetWidth is less inexact than the item's.
+    const container = item.closest(
+      "[data-vivliostyle-page-container]",
+    ) as HTMLElement | null;
+    const scale = container?.offsetWidth
+      ? container.getBoundingClientRect().width / container.offsetWidth
+      : 1;
+    const edge = (side: string) =>
+      (parseFloat(style.getPropertyValue(`border-${side}-width`)) +
+        parseFloat(style.getPropertyValue(`padding-${side}`))) *
+      scale;
+    // The distance from the content start edge to the marker in the inline
+    // direction
+    const shift = vertical
+      ? reverse
+        ? itemRect.bottom - edge("bottom") - markerRect.bottom
+        : markerRect.top - (itemRect.top + edge("top"))
+      : reverse
+        ? itemRect.right - edge("right") - markerRect.right
+        : markerRect.left - (itemRect.left + edge("left"));
+    if (Math.abs(shift) >= 0.01) {
+      marker.style.position = "relative";
+      marker.style.setProperty("inset-inline-start", `${-shift / scale}px`);
+    }
+  }
+}
+
 export class TextSpacingPolyfill {
   getPolyfilledInheritedProps() {
     return ["hanging-punctuation", "text-autospace", "text-spacing-trim"];
@@ -1796,13 +2059,18 @@ export class TextSpacingPolyfill {
     hangingPunctuationVal: Css.Val,
     lang: string | null,
     vertical: boolean,
+    textTransform?: Css.Val,
+    refresh = false,
   ): void {
+    if (TextTransform.isFullWidth(textTransform)) {
+      transformGeneratedContent(element, textTransform, lang);
+    }
     const spacing = resolveSpacing(
       element,
       autospaceVal,
       spacingTrimVal,
       hangingPunctuationVal,
-      normalizeLang(lang),
+      NativeTextSpacing.normalizeLang(lang),
       vertical,
     );
     setNativeTrim(element, spacing, spacing.nativeTrim);
@@ -1811,6 +2079,8 @@ export class TextSpacingPolyfill {
       return;
     }
 
+    const before = refresh ? inlineNeighbor(element, true) : null;
+    const after = refresh ? inlineNeighbor(element, false) : null;
     const whiteSpaceSave = element.style.whiteSpace;
     if ((vertical ? element.offsetHeight : element.offsetWidth) === 0) {
       // Prevent wrong line wrapping
@@ -1845,9 +2115,9 @@ export class TextSpacingPolyfill {
             node,
             spacing,
             {
-              mayBeFirstInBlock: i === 0,
+              mayBeFirstInBlock: i === 0 && !before,
               mayBeContinued: false,
-              mayBeLastInBlock: i === textNodes.length - 1,
+              mayBeLastInBlock: i === textNodes.length - 1 && !after,
             },
             node.length,
           ),
@@ -1862,16 +2132,17 @@ export class TextSpacingPolyfill {
       element,
       NodeFilter.SHOW_TEXT,
     );
-    let prevNode: Text | null = null;
+    let prevNode: Text | null = before;
     let nextNode: Text | null = null;
     for (let node = walker.nextNode() as Text | null; node; node = nextNode) {
       nextNode = walker.nextNode() as Text | null;
+      const following = nextNode ?? after;
       const isFirstInBlock = !prevNode;
       const isFirstAfterForcedLineBreak =
         !prevNode || prevNode.textContent.endsWith("\n");
       const isLastBeforeForcedLineBreak =
-        !nextNode || nextNode.textContent.startsWith("\n");
-      const isLastInBlock = !nextNode;
+        !following || following.textContent.startsWith("\n");
+      const isLastInBlock = !following;
       this.processTextSpacing(
         node,
         isFirstInBlock || isFirstAfterForcedLineBreak,
@@ -1880,7 +2151,7 @@ export class TextSpacingPolyfill {
         isLastBeforeForcedLineBreak,
         isLastInBlock,
         prevNode,
-        nextNode,
+        following,
         spacing,
         () => spacing.autospace,
         vertical,
@@ -2029,12 +2300,118 @@ export class TextSpacingPolyfill {
     }
 
     function getLang(textP: Vtree.TextNodeContext): string | null {
-      return normalizeLang(
+      return NativeTextSpacing.normalizeLang(
         textP.lang ??
           textP.parent.lang ??
           nodeContext?.lang ??
           nodeContext?.parent?.lang,
       );
+    }
+
+    // Wrap the runs of digits combined by `text-combine-upright: digits` in
+    // vertical text before the text spacing is resolved, so that they are
+    // processed as combined text (Issue #2394).
+    // A run continued by the adjacent text crosses a box boundary, and is not
+    // combined, if the adjacent text is also in an ancestor with `digits`
+    // (CSS Writing Modes 4 § 9.1.1)
+    const digitsTexts = new Set<Text>();
+    for (const p of checkPoints) {
+      const textP = getTextToProcess(p);
+      if (
+        textP &&
+        // Not SVG text, which cannot contain the HTML element of combined
+        // text
+        textP.viewNode.parentElement?.namespaceURI === Base.NS.XHTML &&
+        TextCombineUpright.digitsLimit(
+          textP.inheritedProps["text-combine-upright"],
+        )
+      ) {
+        digitsTexts.add(textP.viewNode);
+      }
+    }
+    // The digits of the adjacent text before `text-transform: full-width`,
+    // which keeps the digits to be combined
+    const adjacentDigitsText = (node: Text, before: boolean): string => {
+      const preceding = before && TextCombineUpright.precedingDigits.get(node);
+      if (preceding) {
+        return preceding;
+      }
+      const neighbor = inlineNeighbor(node, before);
+      return neighbor && digitsTexts.has(neighbor)
+        ? Vtree.getUntransformedText(neighbor)
+        : "";
+    };
+    for (let index = checkPoints.length - 1; index >= 0; index--) {
+      const textP = getTextToProcess(checkPoints[index]);
+      if (
+        !digitsTexts.has(textP?.viewNode) ||
+        !TextCombineUpright.isVerticalTypographicMode(textP.writingMode)
+      ) {
+        continue;
+      }
+      const node = textP.viewNode;
+      const limit = TextCombineUpright.digitsLimit(
+        textP.inheritedProps["text-combine-upright"],
+      );
+      if (
+        !limit ||
+        node.parentElement?.localName === TextCombineUpright.TCY_ELEMENT
+      ) {
+        continue;
+      }
+      const runs = TextCombineUpright.findDigitRuns(
+        node.data,
+        limit,
+        adjacentDigitsText(node, true),
+        adjacentDigitsText(node, false),
+      );
+      if (TextTransform.isFullWidth(textP.inheritedProps["text-transform"])) {
+        // The digits kept for a run that turns out to continue in the
+        // adjacent text are not combined, and are transformed
+        const starts = new Set(runs.map(([start]) => start));
+        const data = node.data.replace(/[0-9]+/g, (digits, offset) =>
+          starts.has(offset)
+            ? digits
+            : TextTransform.toFullWidth(digits, false),
+        );
+        if (data !== node.data) {
+          if (!Vtree.untransformedText.has(node)) {
+            Vtree.untransformedText.set(node, node.data);
+          }
+          node.data = data;
+        }
+      }
+      if (!runs.length) {
+        continue;
+      }
+      const runStarts = new Set(runs.map(([start]) => start));
+      const points = splitCheckPoint(
+        checkPoints[index],
+        runs.flat().filter((offset) => offset > 0 && offset < node.length),
+      );
+      checkPoints.splice(index, 1, ...points);
+      const last = points[points.length - 1];
+      for (let j = index + points.length; j < checkPoints.length; j++) {
+        if (checkPoints[j].after && checkPoints[j].viewNode === node) {
+          const after = checkPoints[j].copy().modify();
+          after.viewNode = last.viewNode;
+          after.offsetInNode = last.offsetInNode;
+          checkPoints[j] = after;
+          break;
+        }
+      }
+      let offset = 0;
+      for (const point of points) {
+        const text = point.viewNode as Text;
+        if (runStarts.has(offset)) {
+          const tcy = text.ownerDocument.createElement(
+            TextCombineUpright.TCY_ELEMENT,
+          );
+          text.before(tcy);
+          tcy.appendChild(text);
+        }
+        offset += text.length;
+      }
     }
 
     // Resolve the text spacing of the text in each element. The native
@@ -2049,18 +2426,42 @@ export class TextSpacingPolyfill {
     // Find the block containers before resolveSpacing() sets the styles, so
     // that reading the computed styles does not recalculate them each time.
     const textCheckPoints = new Map<HTMLElement, Vtree.TextNodeContext>();
-    for (const p of checkPoints) {
-      const textP = asTextCheckPoint(p);
+    const fullWidthSpaces: {
+      index: number;
+      point: Vtree.TextNodeContext;
+      limit: number;
+      wordSpacing: string;
+    }[] = [];
+    for (let index = 0; index < checkPoints.length; index++) {
+      const textP = asTextCheckPoint(checkPoints[index]);
       const element = textP?.viewNode.parentElement;
       if (
         !element ||
-        textCheckPoints.has(element) ||
         element.namespaceURI !== Base.NS.XHTML ||
         element.localName === "viv-ts-inner" ||
         element.dataset?.["mathTypeset"] === "true"
       ) {
         continue;
       }
+      if (
+        !TextTransform.nativeFullWidth &&
+        !["style", "script", "textarea", "option"].includes(
+          element.localName,
+        ) &&
+        TextTransform.isFullWidth(textP.inheritedProps["text-transform"]) &&
+        textP.whitespace !== Vtree.Whitespace.PRESERVE &&
+        /[ \t\r\n\f]/.test(textP.viewNode.data) &&
+        (/[^ \t\r\n\f]/.test(textP.viewNode.data) ||
+          isBetweenInlineContent(textP.viewNode))
+      ) {
+        fullWidthSpaces.push({
+          index,
+          point: textP,
+          limit: getLookaheadLimit(textP.viewNode, textP.vertical),
+          wordSpacing: getComputedStyle(element).wordSpacing,
+        });
+      }
+      if (textCheckPoints.has(element)) continue;
       textCheckPoints.set(element, textP);
       blockContainers.set(
         element,
@@ -2079,6 +2480,12 @@ export class TextSpacingPolyfill {
       spacings.set(element, spacing);
       if (!spacing.nativeTrim) {
         fallbackBlockContainers.add(blockContainers.get(element));
+      }
+      // The browser does not take the text of the list item after its
+      // outside marker to be at the start of the line
+      const marker = outsideMarkerOf(element);
+      if (marker?.parentElement) {
+        fallbackBlockContainers.add(marker.parentElement);
       }
     }
     // Check the boundaries between the text in different elements, which the
@@ -2227,11 +2634,31 @@ export class TextSpacingPolyfill {
       return points;
     };
 
+    // Split from the end so that the recorded check point indices stay valid.
+    for (const {
+      index,
+      point,
+      limit,
+      wordSpacing,
+    } of fullWidthSpaces.reverse()) {
+      wrapCollapsibleSpaces(
+        point.viewNode,
+        point.whitespace,
+        (offsets) => splitAt(index, offsets).map((p) => p.viewNode as Text),
+        limit,
+        wordSpacing,
+      );
+    }
+
     // Split the text nodes where the polyfill needs character boundaries.
     // All the offsets are found before splitting, which changes the layout.
     const splits: { index: number; offsets: number[]; deferTail: boolean }[] =
       [];
-    const firstTextIndex = checkPoints.findIndex(getTextToProcess);
+    // The text of the list item after its outside marker is first
+    const firstTextIndex = checkPoints.findIndex((p) => {
+      const textP = getTextToProcess(p);
+      return textP && !outsideMarkerOf(textP.viewNode);
+    });
     let lastTextIndex = checkPoints.length - 1;
     while (
       lastTextIndex >= 0 &&
@@ -2352,7 +2779,12 @@ export class TextSpacingPolyfill {
         const p = checkPoints[i];
         const textP = getTextToProcess(p);
         if (textP) {
-          if (iFirst < 0) {
+          if (
+            iFirst < 0 ||
+            (outsideMarkerOf(checkPoints[iFirst].viewNode) &&
+              !outsideMarkerOf(textP.viewNode))
+          ) {
+            // The text of the list item after its outside marker is first
             iFirst = i;
           }
           const element = textP.viewNode.parentElement;
@@ -2478,11 +2910,16 @@ export class TextSpacingPolyfill {
           // Once an annotation's subtree ends, no later checkpoint can belong
           // to it. Stop there to avoid scanning the paragraph for every ruby.
 
+          const inOutsideMarker = !!outsideMarkerOf(textP.viewNode);
           for (let prev = i - 1; prev >= 0; prev--) {
             const prevP = checkPoints[prev];
             if (!prevP.viewNode?.parentNode) {
               // Detached lookahead is not the edge of the text stream.
               break;
+            }
+            if (!inOutsideMarker && outsideMarkerOf(prevP.viewNode)) {
+              // The outside marker is not in the line of the text
+              continue;
             }
             if (annotation && prevP.viewNode === annotation && !prevP.after) {
               isFirstAfterBreak = true;
@@ -2722,6 +3159,7 @@ export class TextSpacingPolyfill {
         reshapeBlockContainer(target);
       }
     }
+    alignOutsideMarkers(checkPoints);
   }
 
   /**
@@ -3366,6 +3804,7 @@ export function processGeneratedContent(
   hangingPunctuation: Css.Val,
   lang: string | null,
   vertical: boolean,
+  textTransform?: Css.Val,
 ): void {
   textPolyfill.processGeneratedContent(
     element,
@@ -3374,5 +3813,31 @@ export function processGeneratedContent(
     hangingPunctuation,
     lang,
     vertical,
+    textTransform,
+  );
+}
+
+// Restore the spacing context after a late counter/target-text replacement.
+export function refreshGeneratedSpacing(
+  element: HTMLElement,
+  lang: string | null,
+): void {
+  const data = element.getAttribute("data-viv-generated-spacing");
+  if (!data) return;
+  const [auto, trim, hang, vertical] = JSON.parse(data);
+  const keywords = (s: string) => {
+    if (!s) return undefined;
+    const values = s.split(" ").map(Css.getName);
+    return values.length === 1 ? values[0] : new Css.SpaceList(values);
+  };
+  textPolyfill.processGeneratedContent(
+    element,
+    keywords(auto),
+    keywords(trim),
+    keywords(hang),
+    lang,
+    vertical,
+    undefined,
+    true,
   );
 }

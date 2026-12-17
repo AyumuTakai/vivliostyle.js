@@ -706,6 +706,7 @@ export class Column extends VtreeImpl.Container implements Layout.Column {
   }
 
   calculateOffsetInNodeForNodeContext(position: Vtree.NodePosition): number {
+    if (position.processedOffset != null) return position.processedOffset;
     return position.preprocessedTextContent
       ? Diff.resolveNewIndex(
           position.preprocessedTextContent,
@@ -753,6 +754,8 @@ export class Column extends VtreeImpl.Container implements Layout.Column {
           }
         }
         if (firstLetterLength > 0) {
+          const source = VtreeImpl.caseSources.get(viewNode);
+          while (source?.[firstLetterLength] === "") firstLetterLength++;
           const viewText = viewNode.textContent ?? "";
           viewNode.textContent = viewText.slice(0, firstLetterLength);
         }
@@ -5140,6 +5143,17 @@ export class Column extends VtreeImpl.Container implements Layout.Column {
       const target = leadingEdgeContexts[0] || current;
       nodeContext = target;
       target.viewNode.remove();
+      // The boxes that contain the break are fragmented at their block-end
+      // edge, as at an unforced break, e.g. no block-end border and padding
+      // with `box-decoration-break: slice`. doFinishBreak() skips
+      // finishBreak() when pageBreakType is set. (Issue #2392)
+      if (target.parent) {
+        this.layoutContext.processFragmentedBlockEdge(
+          target.parent,
+          this,
+          true,
+        );
+      }
       this.pageBreakType = breakAtTheEdge;
     };
 
